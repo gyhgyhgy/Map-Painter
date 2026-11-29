@@ -1,0 +1,20 @@
+{
+  "game_paths": {
+    "vic2": "E:\\Steam\\steamapps\\common\\Victoria 2",
+    "hoi4": "E:\\Steam\\steamapps\\common\\Hearts of Iron IV"
+  },
+  "mod_paths": {
+    "vic2": null,
+    "hoi4": "E:/Steam/steamapps/workshop/content/394360/3491928466"
+  },
+  "use_mod_overlay": false,
+  "last_steam_root": "E:/Steam/steamapps/common/Victoria 2/mod/GFM",
+  "terrain_opacity": 0.38,
+  "hoi4_border_glow": true,
+  "hoi4_glow_sync_border": false,
+  "border_fx_no_coast": false,
+  "vic2_paper": false,
+  "show_water": true,
+  "water_tint": true,
+  "flip_y": false
+}
