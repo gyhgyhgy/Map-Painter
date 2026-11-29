@@ -3079,64 +3079,6 @@ impl MapPainterApp {
         ctx.request_repaint();
     }
 
-    pub fn sync_with_game_map(&mut self, mode: &str) {
-        let Some((prov_path, src)) = self
-            .style_engine
-            .find_mod_first_with_source(mode, &["provinces.bmp", "provinces.png"], true)
-        else {
-            self.status_text = format!("❌ Не найден provinces.bmp для {}", mode);
-            return;
-        };
-        let reg_path = self
-            .current_reg_path
-            .clone()
-            .unwrap_or_else(|| prov_path.clone());
-        let cntr_path = self
-            .current_cntr_path
-            .clone()
-            .unwrap_or_else(|| prov_path.clone());
-
-        if let Err(e) = self.load_maps_from_files(&prov_path, &reg_path, &cntr_path) {
-            self.status_text = format!("❌ Ошибка синхронизации карты: {}", e);
-            return;
-        }
-
-        // Mark sea provinces from definition.csv if present
-        if let Some((def_path, _)) = self
-            .style_engine
-            .find_mod_first_with_source(mode, &["definition.csv"], true)
-        {
-            if let Ok(text) = std::fs::read_to_string(&def_path) {
-                self.sea_pids.clear();
-                for line in text.lines() {
-                    let parts: Vec<&str> = line.split(';').collect();
-                    if parts.len() >= 5 {
-                        let kind = parts[4].trim().to_ascii_lowercase();
-                        if kind == "sea" || kind == "lake" {
-                            if let (Ok(r), Ok(g), Ok(b)) = (
-                                parts[1].trim().parse::<u8>(),
-                                parts[2].trim().parse::<u8>(),
-                                parts[3].trim().parse::<u8>(),
-                            ) {
-                                let pid = format!("{:02X}{:02X}{:02X}", r, g, b);
-                                if self.map_data.provinces.contains_key(&pid) {
-                                    self.sea_pids.insert(pid);
-                                }
-                            }
-                        }
-                    }
-                }
-                self.update_sea_mask();
-                self.update_sea_edges();
-            }
-        }
-
-        self.render_opts.show_borders = true;
-        self.set_3d_mode(true, Some(mode));
-        self.update_borders(false);
-        self.status_text = format!("🔄 Синхронизировано с {} ({})", mode.to_uppercase(), src);
-    }
-
     pub fn refresh_3d_borders(&mut self) {
         if !self.render_3d.enabled || self.map_data.width == 0 || self.map_data.height == 0 {
             return;

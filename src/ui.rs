@@ -337,10 +337,6 @@ impl MapPainterApp {
             if ui.selectable_label(h4_active, "🎖️ HOI4 3D").on_hover_text("Запустить 3D-режим Hearts of Iron IV").clicked() {
                 self.set_3d_mode(true, Some("hoi4"));
             }
-            if ui.button("🔄 Синхр. с игрой").on_hover_text("Загрузить оригинальные провинции, города и границы из игры/мода").clicked() {
-                let target_mode = if self.style_engine.style_mode == "vic2" { "vic2" } else { "hoi4" };
-                self.sync_with_game_map(target_mode);
-            }
             if ui.button("🗺️ Шаблоны").clicked() {
                 self.templates.open = true;
             }

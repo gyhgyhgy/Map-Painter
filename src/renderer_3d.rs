@@ -1986,6 +1986,7 @@ pub fn build_border_ribbon_upload(
     let curr_lut = &caches.border_curr_lut;
     let bent_lut = &caches.border_bent_lut;
     let reg_lut = map_data.cached_reg_lut.as_deref();
+    let prgb_lut = map_data.cached_prgb_lut.as_deref();
     let has_curr = curr_lut.len() == num_provinces;
     let has_bent = bent_lut.len() == num_provinces;
     let war_bent_set: ahash::AHashSet<i32> = caches
@@ -2024,6 +2025,7 @@ pub fn build_border_ribbon_upload(
             let r1 = reg_lut.map(|rl| rl[u1]).unwrap_or(0);
             let r2 = reg_lut.map(|rl| rl[u2]).unwrap_or(0);
 
+            let diff_p = prgb_lut.map(|pl| pl[u1] != pl[u2]).unwrap_or(true);
             let is_war_edge = c1 == c2 && c1 > 0 && b1 != b2 && (war_bent_set.contains(&b1) || war_bent_set.contains(&b2));
             if show_ext && (c1 != c2 || is_war_edge) {
                 Some(0usize)
@@ -2031,7 +2033,7 @@ pub fn build_border_ribbon_upload(
                 Some(1usize)
             } else if show_reg && ((c1 == c2 && r1 != r2) || (opts.map_mode == "outline" && r1 != r2)) {
                 Some(2usize)
-            } else if show_prov {
+            } else if show_prov && diff_p {
                 Some(3usize)
             } else {
                 None
