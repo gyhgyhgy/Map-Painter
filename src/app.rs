@@ -209,6 +209,8 @@ impl Default for FlagSelectModal {
 pub struct ExportModal {
     pub open: bool,
     pub options: ExportOptions,
+    pub export_3d_res: u8, // 0=viewport, 1=1920x1080, 2=2560x1440, 3=3840x2160
+    pub restore_2d_after_3d_export: bool,
 }
 
 impl Default for ExportModal {
@@ -216,6 +218,8 @@ impl Default for ExportModal {
         Self {
             open: false,
             options: ExportOptions::default(),
+            export_3d_res: 2,
+            restore_2d_after_3d_export: false,
         }
     }
 }
@@ -577,9 +581,58 @@ impl MapPainterApp {
         self.sorted_countries = list;
     }
 
+    fn effective_map_rgb_at(&self, px_idx: usize) -> Option<[u8; 3]> {
+        let o = px_idx.checked_mul(3)?;
+        for l in self.province_layers.iter().rev() {
+            if l.enabled && l.layer_mask.get(px_idx) == Some(&true) && o + 2 < l.raw_arr.len() {
+                return Some([l.raw_arr[o], l.raw_arr[o + 1], l.raw_arr[o + 2]]);
+            }
+        }
+        if o + 2 < self.map_data.arr_countries_initial.len() {
+            Some([
+                self.map_data.arr_countries_initial[o],
+                self.map_data.arr_countries_initial[o + 1],
+                self.map_data.arr_countries_initial[o + 2],
+            ])
+        } else {
+            None
+        }
+    }
+
+    fn current_province_rgb(&self, pid: &str, px_idx: Option<usize>) -> Option<[u8; 3]> {
+        if let Some(cid) = self.map_data.ownership.get(pid) {
+            if let Some(c) = self.map_data.countries.get(cid) {
+                return Some(hex_to_rgb(&c.color_hex));
+            }
+        }
+        px_idx.and_then(|i| self.effective_map_rgb_at(i))
+    }
+
+    fn current_map_rgb_at(&self, px_idx: usize) -> Option<[u8; 3]> {
+        if let Some(&ni_i32) = self.map_data.prov_map_2d.get(px_idx) {
+            if ni_i32 >= 0 {
+                if let Some(pid) = self.map_data.num_to_pid.get(ni_i32 as usize) {
+                    if let Some(cid) = self.map_data.ownership.get(pid) {
+                        if let Some(c) = self.map_data.countries.get(cid) {
+                            return Some(hex_to_rgb(&c.color_hex));
+                        }
+                    }
+                }
+            }
+        }
+        self.effective_map_rgb_at(px_idx)
+    }
+
     pub fn is_sea_province(&self, pid: &str, coords: Option<(usize, usize)>) -> bool {
-        if self.sea_color_rgb.is_none() {
+        let Some(srgb) = self.sea_color_rgb else {
             return false;
+        };
+        if let Some(cid) = self.map_data.ownership.get(pid) {
+            if let Some(c) = self.map_data.countries.get(cid) {
+                if hex_to_rgb(&c.color_hex) != srgb {
+                    return false;
+                }
+            }
         }
         if self.sea_pids.contains(pid) {
             return true;
@@ -587,15 +640,11 @@ impl MapPainterApp {
         if let Some((x, y)) = coords {
             let w = self.map_data.width;
             let h = self.map_data.height;
-            if x < w && y < h && self.map_data.arr_countries_initial.len() == w * h * 3 {
-                let o = (y * w + x) * 3;
-                let rgb = [
-                    self.map_data.arr_countries_initial[o],
-                    self.map_data.arr_countries_initial[o + 1],
-                    self.map_data.arr_countries_initial[o + 2],
-                ];
-                if Some(rgb) == self.sea_color_rgb {
-                    return true;
+            if x < w && y < h {
+                if let Some(rgb) = self.current_map_rgb_at(y * w + x) {
+                    if rgb == srgb {
+                        return true;
+                    }
                 }
             }
         }
@@ -613,8 +662,7 @@ impl MapPainterApp {
             return;
         }
         let px_at = |x: usize, y: usize| -> [u8; 3] {
-            let o = (y * w + x) * 3;
-            [arr[o], arr[o + 1], arr[o + 2]]
+            self.effective_map_rgb_at(y * w + x).unwrap_or([0, 0, 0])
         };
         let corners = [px_at(0, 0), px_at(w - 1, 0), px_at(0, h - 1), px_at(w - 1, h - 1)];
         let mut c_counts: AHashMap<[u8; 3], usize> = AHashMap::new();
@@ -660,12 +708,17 @@ impl MapPainterApp {
             self.sea_color_hex = Some(rgb_to_hex(rgb));
             self.render_opts.sea_color_rgb = Some(rgb);
             self.sea_pids.clear();
+            let mut matched = Vec::new();
             for (pid, pdata) in &self.map_data.provinces {
                 let cx = pdata.center.0 as usize;
                 let cy = pdata.center.1 as usize;
-                if cx < w && cy < h && px_at(cx, cy) == rgb {
-                    self.sea_pids.insert(pid.clone());
+                let px = (cx < w && cy < h).then_some(cy * w + cx);
+                if self.current_province_rgb(pid, px) == Some(rgb) {
+                    matched.push(pid.clone());
                 }
+            }
+            for pid in matched {
+                self.sea_pids.insert(pid);
             }
             self.update_sea_mask();
             self.update_sea_edges();
@@ -675,16 +728,14 @@ impl MapPainterApp {
     pub fn finish_pick_sea(&mut self, ox: usize, oy: usize) {
         let w = self.map_data.width;
         let h = self.map_data.height;
-        if ox >= w || oy >= h || self.map_data.arr_countries_initial.len() != w * h * 3 {
+        if ox >= w || oy >= h {
             self.active_tool = ToolId::BrushProvince;
             return;
         }
-        let o = (oy * w + ox) * 3;
-        let rgb = [
-            self.map_data.arr_countries_initial[o],
-            self.map_data.arr_countries_initial[o + 1],
-            self.map_data.arr_countries_initial[o + 2],
-        ];
+        let Some(rgb) = self.current_map_rgb_at(oy * w + ox) else {
+            self.active_tool = ToolId::BrushProvince;
+            return;
+        };
         self.sea_color_rgb = Some(rgb);
         self.sea_color_hex = Some(rgb_to_hex(rgb));
         self.render_opts.sea_color_rgb = Some(rgb);
@@ -692,16 +743,9 @@ impl MapPainterApp {
         for (pid, pdata) in &self.map_data.provinces {
             let cx = pdata.center.0 as usize;
             let cy = pdata.center.1 as usize;
-            if cx < w && cy < h {
-                let co = (cy * w + cx) * 3;
-                let prgb = [
-                    self.map_data.arr_countries_initial[co],
-                    self.map_data.arr_countries_initial[co + 1],
-                    self.map_data.arr_countries_initial[co + 2],
-                ];
-                if prgb == rgb {
-                    self.sea_pids.insert(pid.clone());
-                }
+            let px = (cx < w && cy < h).then_some(cy * w + cx);
+            if self.current_province_rgb(pid, px) == Some(rgb) {
+                self.sea_pids.insert(pid.clone());
             }
         }
         self.update_sea_mask();
@@ -745,16 +789,48 @@ impl MapPainterApp {
         let Some(srgb) = self.sea_color_rgb else {
             self.sea_mask = Some(vec![false; n]);
             self.border_caches.invalidate_coast_shadows();
+            self.style_engine.cached_coast_mask = None;
+            self.render_3d.loaded_assets_key = None;
+            self.render_3d.gpu_map_uploaded = false;
             return;
         };
         let mut mask = vec![false; n];
-        if self.map_data.arr_countries_initial.len() == n * 3 {
-            for (i, c) in self.map_data.arr_countries_initial.chunks_exact(3).enumerate() {
-                if [c[0], c[1], c[2]] == srgb {
-                    mask[i] = true;
+        let mut layer_covered = vec![false; n];
+        for l in &self.province_layers {
+            if l.enabled && l.raw_arr.len() == n * 3 && l.layer_mask.len() == n {
+                for i in 0..n {
+                    if l.layer_mask[i] {
+                        layer_covered[i] = true;
+                    }
                 }
             }
         }
+        let has_init = self.map_data.arr_countries_initial.len() == n * 3;
+        let has_prov = self.map_data.arr_provincial.len() == n * 3;
+        for i in 0..n {
+            let o = i * 3;
+            let rgb = if layer_covered[i] && has_prov {
+                [self.map_data.arr_provincial[o], self.map_data.arr_provincial[o + 1], self.map_data.arr_provincial[o + 2]]
+            } else if has_init {
+                [self.map_data.arr_countries_initial[o], self.map_data.arr_countries_initial[o + 1], self.map_data.arr_countries_initial[o + 2]]
+            } else {
+                continue;
+            };
+            if rgb == srgb {
+                mask[i] = true;
+            }
+        }
+        // Drop stale sea_pids entries that are now owned by a non-sea-colored country (painted land)
+        let ownership = &self.map_data.ownership;
+        let countries = &self.map_data.countries;
+        self.sea_pids.retain(|pid| {
+            if let Some(cid) = ownership.get(pid) {
+                if let Some(c) = countries.get(cid) {
+                    return hex_to_rgb(&c.color_hex) == srgb;
+                }
+            }
+            true
+        });
         for pid in &self.sea_pids {
             if let Some(&ni) = self.map_data.pid_to_num.get(pid) {
                 self.map_data.prov_pixel_indices.for_each_pixel(ni, |px| mask[px] = true);
@@ -762,9 +838,11 @@ impl MapPainterApp {
         }
         // Guarantee land countries & flagged countries are never treated as sea
         for (pid, cid) in &self.map_data.ownership {
-            if self.map_data.countries.contains_key(cid) && !self.sea_pids.contains(pid) {
-                if let Some(&ni) = self.map_data.pid_to_num.get(pid) {
-                    self.map_data.prov_pixel_indices.for_each_pixel(ni, |px| mask[px] = false);
+            if let Some(c) = self.map_data.countries.get(cid) {
+                if hex_to_rgb(&c.color_hex) != srgb || !self.sea_pids.contains(pid) {
+                    if let Some(&ni) = self.map_data.pid_to_num.get(pid) {
+                        self.map_data.prov_pixel_indices.for_each_pixel(ni, |px| mask[px] = false);
+                    }
                 }
             }
         }
@@ -782,6 +860,8 @@ impl MapPainterApp {
         self.sea_mask = Some(mask);
         self.border_caches.invalidate_coast_shadows();
         self.style_engine.cached_coast_mask = None;
+        self.render_3d.loaded_assets_key = None;
+        self.render_3d.gpu_map_uploaded = false;
     }
 
     pub fn update_sea_edges(&mut self) {
@@ -847,6 +927,9 @@ impl MapPainterApp {
             false,
             fast_mode,
         );
+        if self.render_3d.enabled && !fast_mode {
+            self.refresh_3d_borders();
+        }
     }
 
     pub fn invalidate_render_cache(&mut self) {
@@ -1069,6 +1152,9 @@ impl MapPainterApp {
                 self.map_data.ownership.insert(pid.clone(), new_country_id.to_string());
                 self.map_data.layer_piece_ownership.insert(pid.clone(), new_country_id.to_string());
                 self.map_data.occupations.remove(&pid);
+                if Some(c_rgb) != self.sea_color_rgb {
+                    self.sea_pids.remove(&pid);
+                }
 
                 if let Some(&ni) = self.map_data.pid_to_num.get(&pid) {
                     let s_int = if has_owner_idx {
@@ -1770,6 +1856,51 @@ impl MapPainterApp {
         self.status_text = format!("🗑️ Страна «{}» удалена.", cname);
     }
 
+    pub fn purge_empty_countries(&mut self) -> usize {
+        let empty_cids: Vec<String> = self
+            .map_data
+            .countries
+            .keys()
+            .filter(|cid| {
+                let (owned, occ) = self.country_stats.get(*cid).copied().unwrap_or((0, 0));
+                owned == 0 && occ == 0
+            })
+            .cloned()
+            .collect();
+        if empty_cids.is_empty() {
+            self.status_text = "ℹ️ Пустых стран (0 пров.) не найдено.".to_string();
+            return 0;
+        }
+        self.record_history(&format!("Удаление пустых стран ({})", empty_cids.len()));
+        let cnt = empty_cids.len();
+        for cid in &empty_cids {
+            self.map_data.countries.remove(cid);
+            self.map_data.country_flags.remove(cid);
+            self.map_data.country_flag_paths.remove(cid);
+            self.map_data.flag_transforms.remove(cid);
+            if self.inspector_selected_cid.as_deref() == Some(cid.as_str()) {
+                self.inspector_selected_cid = None;
+            }
+        }
+        let valid_cids: AHashSet<String> = self.map_data.countries.keys().cloned().collect();
+        for c in self.map_data.countries.values_mut() {
+            if let Some(ref vz) = c.vassal_of {
+                if !valid_cids.contains(vz) {
+                    c.vassal_of = None;
+                }
+            }
+        }
+        if let Some(ref aid) = self.active_country_id {
+            if !self.map_data.countries.contains_key(aid) {
+                self.pick_initial_active_country();
+            }
+        }
+        self.recompute_country_stats();
+        self.invalidate_render_cache();
+        self.status_text = format!("🧹 Удалено пустых стран (нет на карте): {}", cnt);
+        cnt
+    }
+
     // --- Pointer interaction on map ---
     pub fn pid_at_map_coord(&self, mx: i32, my: i32) -> Option<String> {
         let w = self.map_data.width as i32;
@@ -1872,9 +2003,13 @@ impl MapPainterApp {
         match self.active_tool {
             ToolId::Eyedropper => {
                 if let Some(cid) = current_owner {
-                    self.active_country_id = Some(cid.clone());
-                    self.active_tool = ToolId::BrushProvince;
-                    self.status_text = format!("💉 Выбрана страна: {}", self.map_data.countries[&cid].name);
+                    if let Some(c) = self.map_data.countries.get(&cid) {
+                        self.active_country_id = Some(cid.clone());
+                        self.active_tool = ToolId::BrushProvince;
+                        self.status_text = format!("💉 Выбрана страна: {}", c.name);
+                    } else {
+                        self.status_text = format!("⚠️ Страна «{}» отсутствует в списке стран.", cid);
+                    }
                 }
                 return;
             }
@@ -2145,9 +2280,18 @@ impl MapPainterApp {
             }
             ToolId::ClaimEntireRegion => {
                 if let Some(r_hex) = self.map_data.provinces.get(pid).map(|p| p.region_color.clone()) {
-                    let rpids = self.map_data.region_provinces.get(&r_hex).cloned().unwrap_or_default();
-                    let pieces = self.map_data.get_same_province_pieces(&rpids, &self.sea_pids);
-                    self.recolor_provinces_inplace(&pieces, &active_cid, false, false, false);
+                    let rpids: Vec<String> = self
+                        .map_data
+                        .region_provinces
+                        .get(&r_hex)
+                        .cloned()
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter(|p| !self.sea_pids.contains(p))
+                        .collect();
+                    if !rpids.is_empty() {
+                        self.recolor_provinces_inplace(&rpids, &active_cid, false, false, false);
+                    }
                 }
             }
             ToolId::ClaimCountryRegion => {
@@ -2164,6 +2308,7 @@ impl MapPainterApp {
                         .cloned()
                         .unwrap_or_default()
                         .into_iter()
+                        .filter(|p| !self.sea_pids.contains(p))
                         .filter(|p| self.map_data.ownership.get(p).map(|s| s.as_str()) == Some(co.as_str()))
                         .filter(|p| shift || cur_sub.as_ref() == self.map_data.border_entity.get(p))
                         .collect();
@@ -2384,7 +2529,6 @@ impl MapPainterApp {
 
         self.record_history("🗺️ Шаблон стран");
         if self.templates.release_all {
-            let mut used_colors: AHashSet<String> = self.map_data.countries.values().map(|c| c.color_hex.to_uppercase()).collect();
             let mut released = 0usize;
             let groups: Vec<(u32, Vec<String>)> = self.templates.groups.iter().map(|(&k, v)| (k, v.clone())).collect();
             for (col_u32, gpids) in groups {
@@ -2403,13 +2547,7 @@ impl MapPainterApp {
                 self.templates.template_counter += 1;
                 let tcid = format!("T_{}", self.templates.template_counter);
                 let hex = rgb_to_hex(crate::color::u32_to_rgb(col_u32));
-                let final_hex = if used_colors.contains(&hex) {
-                    get_next_available_color(&used_colors, self.templates.template_counter)
-                } else {
-                    hex
-                };
-                used_colors.insert(final_hex.clone());
-                self.map_data.countries.insert(tcid.clone(), Country::new(tcid.clone(), get_color_name(&final_hex), final_hex));
+                self.map_data.countries.insert(tcid.clone(), Country::new(tcid.clone(), get_color_name(&hex), hex));
                 self.recolor_provinces_inplace(&filt, &tcid, false, false, true);
                 released += 1;
             }
@@ -2636,6 +2774,14 @@ impl MapPainterApp {
                 self.status_text = format!("☢️ Ядерный удар нанесён! Кратеров: {}", self.nuke.craters.len());
             }
         }
+        let export_msg = self.render_3d.pending.lock().last_export_status.take();
+        if let Some(msg) = export_msg {
+            self.status_text = msg;
+            if self.export_modal.restore_2d_after_3d_export {
+                self.export_modal.restore_2d_after_3d_export = false;
+                self.set_3d_mode(false, None);
+            }
+        }
         if self.render_3d.enabled && self.render_3d.animated_water {
             ctx.request_repaint_after(std::time::Duration::from_millis(25));
         }
@@ -2726,6 +2872,7 @@ impl MapPainterApp {
         if !self.map_data.occupations.is_empty() {
             refresh_all_occupation_stripes(&mut self.map_data);
         }
+        self.update_sea_mask();
         self.update_sea_edges();
         if self.has_active_borders() {
             self.update_borders(false);
@@ -2739,11 +2886,15 @@ impl MapPainterApp {
         if tab == LayerTab::Provinces {
             if let Some(pos) = self.province_layers.iter().position(|l| l.id == lid) {
                 let l = self.province_layers.remove(pos);
+                let has_init = self.map_data.arr_countries_initial.len() == n_px * 3;
                 for i in 0..n_px {
                     if l.layer_mask[i] {
                         let o = i * 3;
                         self.map_data.base_arr_provincial[o..o + 3].copy_from_slice(&l.raw_arr[o..o + 3]);
                         self.map_data.baked_arr_provincial[o..o + 3].copy_from_slice(&l.raw_arr[o..o + 3]);
+                        if has_init {
+                            self.map_data.arr_countries_initial[o..o + 3].copy_from_slice(&l.raw_arr[o..o + 3]);
+                        }
                     }
                 }
                 self.rebuild_layers();
@@ -2771,11 +2922,15 @@ impl MapPainterApp {
         let mut kept_p = Vec::new();
         for l in self.province_layers.drain(..) {
             if l.enabled {
+                let has_init = self.map_data.arr_countries_initial.len() == n_px * 3;
                 for i in 0..n_px {
                     if l.layer_mask[i] {
                         let o = i * 3;
                         self.map_data.base_arr_provincial[o..o + 3].copy_from_slice(&l.raw_arr[o..o + 3]);
                         self.map_data.baked_arr_provincial[o..o + 3].copy_from_slice(&l.raw_arr[o..o + 3]);
+                        if has_init {
+                            self.map_data.arr_countries_initial[o..o + 3].copy_from_slice(&l.raw_arr[o..o + 3]);
+                        }
                     }
                 }
                 cnt += 1;
@@ -2858,12 +3013,168 @@ impl MapPainterApp {
         self.render_3d.current_assets = Some(arc);
         self.render_3d.loaded_assets_key = Some(desired_key);
         self.render_3d.gpu_map_uploaded = false;
+        self.refresh_3d_borders();
+    }
+
+    pub fn start_3d_export_dialog(&mut self, ctx: &egui::Context) {
+        self.start_3d_export_dialog_ex(ctx, false);
+    }
+
+    pub fn start_3d_export_dialog_ex(&mut self, ctx: &egui::Context, flat_full_map: bool) {
+        let default_name = if flat_full_map { "map_3d_full.png" } else { "map_3d_screenshot.png" };
+        let Some(path) = rfd::FileDialog::new()
+            .add_filter("PNG", &["png"])
+            .add_filter("JPEG", &["jpg", "jpeg"])
+            .add_filter("WEBP", &["webp"])
+            .set_file_name(default_name)
+            .save_file()
+        else {
+            return;
+        };
+
+        if !self.render_3d.enabled {
+            self.export_modal.restore_2d_after_3d_export = true;
+            self.set_3d_mode(true, None);
+        }
+
+        let (ew, eh) = if flat_full_map {
+            let mw = self.map_data.width.max(64) as u32;
+            let mh = self.map_data.height.max(64) as u32;
+            let cap = 8192u32;
+            if mw > cap || mh > cap {
+                let s = (cap as f32 / mw as f32).min(cap as f32 / mh as f32);
+                (((mw as f32 * s).round() as u32).max(64), ((mh as f32 * s).round() as u32).max(64))
+            } else {
+                (mw, mh)
+            }
+        } else {
+            match self.export_modal.export_3d_res {
+                0 => {
+                    let r = self.render_3d.last_viewport_rect;
+                    let ppp = ctx.pixels_per_point();
+                    if r.width() > 64.0 && r.height() > 64.0 {
+                        ((r.width() * ppp).round() as u32, (r.height() * ppp).round() as u32)
+                    } else {
+                        (1920, 1080)
+                    }
+                }
+                1 => (1920, 1080),
+                3 => (3840, 2160),
+                _ => (2560, 1440),
+            }
+        };
+
+        self.render_3d.pending.lock().export_request = Some(crate::renderer_3d::Export3dRequest {
+            path,
+            width: ew,
+            height: eh,
+            camera: self.render_3d.camera.clone(),
+            flat_full_map,
+        });
+        self.status_text = if flat_full_map {
+            format!("⏳ Экспортируем полную карту в 3D-стиле ({}×{})...", ew, eh)
+        } else {
+            format!("⏳ Рендерим 3D-скриншот ({}×{})...", ew, eh)
+        };
+        ctx.request_repaint();
+    }
+
+    pub fn sync_with_game_map(&mut self, mode: &str) {
+        let Some((prov_path, src)) = self
+            .style_engine
+            .find_mod_first_with_source(mode, &["provinces.bmp", "provinces.png"], true)
+        else {
+            self.status_text = format!("❌ Не найден provinces.bmp для {}", mode);
+            return;
+        };
+        let reg_path = self
+            .current_reg_path
+            .clone()
+            .unwrap_or_else(|| prov_path.clone());
+        let cntr_path = self
+            .current_cntr_path
+            .clone()
+            .unwrap_or_else(|| prov_path.clone());
+
+        if let Err(e) = self.load_maps_from_files(&prov_path, &reg_path, &cntr_path) {
+            self.status_text = format!("❌ Ошибка синхронизации карты: {}", e);
+            return;
+        }
+
+        // Mark sea provinces from definition.csv if present
+        if let Some((def_path, _)) = self
+            .style_engine
+            .find_mod_first_with_source(mode, &["definition.csv"], true)
+        {
+            if let Ok(text) = std::fs::read_to_string(&def_path) {
+                self.sea_pids.clear();
+                for line in text.lines() {
+                    let parts: Vec<&str> = line.split(';').collect();
+                    if parts.len() >= 5 {
+                        let kind = parts[4].trim().to_ascii_lowercase();
+                        if kind == "sea" || kind == "lake" {
+                            if let (Ok(r), Ok(g), Ok(b)) = (
+                                parts[1].trim().parse::<u8>(),
+                                parts[2].trim().parse::<u8>(),
+                                parts[3].trim().parse::<u8>(),
+                            ) {
+                                let pid = format!("{:02X}{:02X}{:02X}", r, g, b);
+                                if self.map_data.provinces.contains_key(&pid) {
+                                    self.sea_pids.insert(pid);
+                                }
+                            }
+                        }
+                    }
+                }
+                self.update_sea_mask();
+                self.update_sea_edges();
+            }
+        }
+
+        self.render_opts.show_borders = true;
+        self.set_3d_mode(true, Some(mode));
+        self.update_borders(false);
+        self.status_text = format!("🔄 Синхронизировано с {} ({})", mode.to_uppercase(), src);
+    }
+
+    pub fn refresh_3d_borders(&mut self) {
+        if !self.render_3d.enabled || self.map_data.width == 0 || self.map_data.height == 0 {
+            return;
+        }
+        if self.border_caches.border_curr_lut.len() != self.map_data.num_provinces
+            || self.map_data.cached_reg_lut.is_none()
+        {
+            update_borders_mask(
+                &mut self.map_data,
+                &self.sea_pids,
+                self.sea_mask.as_deref(),
+                &self.render_opts,
+                &mut self.border_caches,
+                false,
+                false,
+            );
+        }
+        let b_up = crate::renderer_3d::build_border_ribbon_upload(
+            &self.map_data,
+            &self.border_caches,
+            self.sea_mask.as_deref(),
+            &self.render_opts,
+            self.render_3d.current_assets.as_deref(),
+            2,
+            self.render_3d.vic2.show_coast_borders,
+            self.render_3d.vic2.show_sea_borders,
+        );
+        self.render_3d.pending.lock().border_upload = Some(b_up);
     }
 
     pub fn set_3d_mode(&mut self, enable: bool, profile_mode: Option<&str>) {
         if let Some(m) = profile_mode {
             self.style_engine.style_mode = m.to_string();
             self.style_engine.invalidate_bake();
+        }
+        if enable {
+            self.update_sea_mask();
+            self.update_sea_edges();
         }
         self.render_3d.enabled = enable;
         self.render_3d.loaded_assets_key = None;
@@ -2878,6 +3189,7 @@ impl MapPainterApp {
             return;
         }
         let apply_2d_style = !self.render_3d.enabled;
+        let apply_raster_borders = !self.render_3d.enabled;
         let tex_filter = match self.filter_mode {
             FilterMode::Nearest => TextureFilter::Nearest,
             FilterMode::Smooth => TextureFilter::Linear,
@@ -2911,6 +3223,7 @@ impl MapPainterApp {
                 None,
                 fast,
                 apply_2d_style,
+                apply_raster_borders,
             );
             if self.full_rendered_rgba.len() != w * h {
                 self.full_rendered_rgba.resize(w * h, Color32::BLACK);
@@ -2945,6 +3258,7 @@ impl MapPainterApp {
                     self.sea_mask.as_deref(),
                     ext_borders,
                 );
+                self.refresh_3d_borders();
             }
             self.last_tex_filter = Some(tex_filter);
             self.full_cache_dirty = false;
@@ -2964,6 +3278,7 @@ impl MapPainterApp {
                     Some([bx0, by0, bx1, by1]),
                     self.is_painting_drag,
                     apply_2d_style,
+                    apply_raster_borders,
                 );
                 let mut patch_pixels = Vec::with_capacity(bw * bh);
                 for sy in 0..bh {
@@ -3000,6 +3315,9 @@ impl MapPainterApp {
                         self.sea_mask.as_deref(),
                         ext_borders,
                     );
+                    if !self.is_painting_drag {
+                        self.refresh_3d_borders();
+                    }
                 }
                 self.last_tex_filter = Some(tex_filter);
             }
@@ -3120,7 +3438,7 @@ impl MapPainterApp {
                 let p = loaded.project;
                 self.province_layers = loaded.province_layers;
                 self.region_layers = loaded.region_layers;
-                self.layer_thumbs.clear();
+                // Do not drop TextureHandles mid-frame after draw_left_dock rendered them; unused entries are harmless.
                 self.current_save_name = Some(p.name.clone());
                 self.render_opts.map_mode = p.map_mode;
                 self.active_country_id = p.active_country_id;
@@ -3243,7 +3561,9 @@ impl MapPainterApp {
             render_country_flag(&mut self.map_data, &self.sea_pids, &mut self.flag_cache, true, cid, false, None);
             self.update_sea_mask();
             self.invalidate_render_cache();
-            self.active_flag_preview_tex = None;
+            if let Some((ref mut k, _)) = self.active_flag_preview_tex {
+                k.clear(); // force clean in-place reload at start of next frame without mid-frame drop
+            }
             self.status_text = format!("🚩 Флаг назначен стране {}", cid);
         }
     }
@@ -3255,7 +3575,9 @@ impl MapPainterApp {
             self.map_data.country_flags.remove(cid);
             self.map_data.country_flag_paths.remove(cid);
             self.flag_cache.components_cache.remove(cid);
-            self.active_flag_preview_tex = None;
+            if let Some((ref mut k, _)) = self.active_flag_preview_tex {
+                k.clear();
+            }
             self.invalidate_render_cache();
         }
     }

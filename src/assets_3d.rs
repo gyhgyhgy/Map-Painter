@@ -56,11 +56,21 @@ pub struct Assets3dGpuData {
     pub extra_h: u32,
     pub extra_rgba: Vec<u8>, // HOI4: reflection.dds sky/env | Vic2: map_overlay_tile.dds parchment
 
+    pub vic2_sheet_w: u32,
+    pub vic2_sheet_h: u32,
+    pub vic2_sheet_rgba: Vec<u8>, // Vic2 texturesheet.tga (8x8 tile sheet)
+
+    // Native-resolution crisp river mask (R8Unorm, 1 byte per pixel at map_w x map_h)
+    pub river_w: u32,
+    pub river_h: u32,
+    pub river_r8: Vec<u8>,
+
     pub status_summary: String,
 }
 
 impl Assets3dGpuData {
-    /// Bilinearly samples height in [0.0, 1.0] at normalized UV (0..1, 0..1).
+    /// Samples height in [0.0, 1.0] using the EXACT triangle barycentric split of `build_height_mesh`
+    /// (`[i00, i01, i10]`, `[i10, i01, i11]`) so border ribbons sit directly on the terrain triangles.
     pub fn sample_height_uv(&self, u: f32, v: f32) -> f32 {
         if self.mesh_w < 2 || self.mesh_h < 2 || self.height_grid.is_empty() {
             return self.water_level;
@@ -69,16 +79,18 @@ impl Assets3dGpuData {
         let vc = v.clamp(0.0, 1.0) * (self.mesh_h - 1) as f32;
         let x0 = (uc.floor() as u32).min(self.mesh_w - 2) as usize;
         let y0 = (vc.floor() as u32).min(self.mesh_h - 2) as usize;
-        let tx = uc - x0 as f32;
-        let ty = vc - y0 as f32;
+        let tx = (uc - x0 as f32).clamp(0.0, 1.0);
+        let ty = (vc - y0 as f32).clamp(0.0, 1.0);
         let w = self.mesh_w as usize;
         let h00 = self.height_grid[y0 * w + x0];
         let h10 = self.height_grid[y0 * w + x0 + 1];
         let h01 = self.height_grid[(y0 + 1) * w + x0];
         let h11 = self.height_grid[(y0 + 1) * w + x0 + 1];
-        let hx0 = h00 * (1.0 - tx) + h10 * tx;
-        let hx1 = h01 * (1.0 - tx) + h11 * tx;
-        hx0 * (1.0 - ty) + hx1 * ty
+        if tx + ty <= 1.0 {
+            h00 + (h10 - h00) * tx + (h01 - h00) * ty
+        } else {
+            h11 + (h01 - h11) * (1.0 - tx) + (h10 - h11) * (1.0 - ty)
+        }
     }
 }
 
@@ -114,7 +126,200 @@ fn load_native_rgba(path: &Path, max_dim: u32, flip_y: bool) -> Result<(u32, u32
     Ok((w, h, rgba.into_raw()))
 }
 
+fn paper_luma_stats(rgba: &[u8]) -> (f32, f32) {
+    let n = rgba.len() / 4;
+    if n == 0 {
+        return (128.0, 0.0);
+    }
+    let mut sum = 0.0f64;
+    let mut sum_sq = 0.0f64;
+    for px in rgba.chunks_exact(4) {
+        let l = 0.299 * px[0] as f64 + 0.587 * px[1] as f64 + 0.114 * px[2] as f64;
+        sum += l;
+        sum_sq += l * l;
+    }
+    let mean = sum / n as f64;
+    let var = (sum_sq / n as f64 - mean * mean).max(0.0);
+    (mean as f32, var.sqrt() as f32)
+}
+
+fn normalize_paper_rgba(rgba: &mut [u8]) {
+    let (mean, std_dev) = paper_luma_stats(rgba);
+    let gain = if std_dev >= 0.5 && std_dev < 17.5 {
+        (17.5 / std_dev).min(4.5)
+    } else {
+        1.0
+    };
+    for px in rgba.chunks_exact_mut(4) {
+        let lum = 0.299 * px[0] as f32 + 0.587 * px[1] as f32 + 0.114 * px[2] as f32;
+        let centered = 128.0 + (lum - mean) * gain;
+        px[0] = (centered + 3.0).round().clamp(0.0, 255.0) as u8;
+        px[1] = (centered + 1.0).round().clamp(0.0, 255.0) as u8;
+        px[2] = (centered - 3.0).round().clamp(0.0, 255.0) as u8;
+        px[3] = 255;
+    }
+}
+
+fn synthesize_parchment_tile(size: u32) -> (u32, u32, Vec<u8>) {
+    let s = size as usize;
+    let mut out = vec![255u8; s * s * 4];
+    for y in 0..s {
+        for x in 0..s {
+            let fx = x as f32 / s as f32 * std::f32::consts::TAU;
+            let fy = y as f32 / s as f32 * std::f32::consts::TAU;
+            // Periodic woven paper grain + fine random fiber noise
+            let wave = (fx * 3.0 + (fy * 2.0).sin()).sin() * 7.0
+                + (fy * 5.0 - (fx * 3.0).cos()).cos() * 6.0
+                + (fx * 11.0 + fy * 7.0).sin() * 4.0;
+            let h1 = (((x.wrapping_mul(374761393) ^ y.wrapping_mul(668265263))
+                .wrapping_mul(1274126177))
+                >> 16) as f32
+                / 65535.0;
+            let h2 = ((((x / 2).wrapping_mul(1103515245) ^ (y / 2).wrapping_mul(12345))
+                .wrapping_mul(2654435761))
+                >> 16) as f32
+                / 65535.0;
+            let val = 128.0 + wave + (h1 - 0.5) * 32.0 + (h2 - 0.5) * 24.0;
+            let o = (y * s + x) * 4;
+            out[o] = (val + 4.0).round().clamp(0.0, 255.0) as u8;
+            out[o + 1] = (val + 1.0).round().clamp(0.0, 255.0) as u8;
+            out[o + 2] = (val - 5.0).round().clamp(0.0, 255.0) as u8;
+        }
+    }
+    (size, size, out)
+}
+
+fn find_first_dir_ci(dir: &Path, candidates: &[&str]) -> Option<std::path::PathBuf> {
+    let rd = std::fs::read_dir(dir).ok()?;
+    let entries: Vec<(String, std::path::PathBuf)> = rd
+        .flatten()
+        .filter_map(|e| e.file_name().to_str().map(|s| (s.to_lowercase(), e.path())))
+        .collect();
+    for cand in candidates {
+        let low = cand.to_lowercase();
+        if let Some((_, p)) = entries.iter().find(|(n, _)| *n == low) {
+            return Some(p.clone());
+        }
+    }
+    None
+}
+
+fn load_vic2_paper_tile(style_engine: &MapStyleEngine, loaded_parts: &mut Vec<String>) -> (u32, u32, Vec<u8>) {
+    let paper_cands = ["map_overlay_tile.dds", "map_overlay_tile.tga", "overlay_tile.dds", "overlay_tile.png"];
+
+    // 1. Try active mod/game selection first, rejecting flat blank mod stubs (std_dev < 1.5, e.g. GFM dummy).
+    if let Some((p_fp, src)) = style_engine
+        .find_mod_first_with_source("vic2", &paper_cands, false)
+        .or_else(|| style_engine.find_mod_first_with_source("vic2", &paper_cands, true))
+    {
+        if let Ok((w, h, mut rgba)) = load_native_rgba(&p_fp, 1024, false) {
+            let (_, std_dev) = paper_luma_stats(&rgba);
+            if std_dev >= 1.5 {
+                normalize_paper_rgba(&mut rgba);
+                loaded_parts.push(format!("paper({})", src));
+                return (w, h, rgba);
+            }
+        }
+    }
+
+    // 2. Fall back to vanilla Victoria 2 root (and ../../ parent if game_path points to a mod subfolder).
+    if let Some(g_str) = style_engine.get_game_path("vic2") {
+        let gp = Path::new(g_str);
+        let mut search_roots = vec![gp.to_path_buf()];
+        if let Some(parent_game) = gp.parent().and_then(|p| p.parent()) {
+            search_roots.push(parent_game.to_path_buf());
+        }
+        for root in search_roots {
+            for dir in [root.join("map").join("terrain"), root.join("map"), root.clone()] {
+                if let Some(fp) = find_first_dir_ci(&dir, &paper_cands) {
+                    if let Ok((w, h, mut rgba)) = load_native_rgba(&fp, 1024, false) {
+                        let (_, std_dev) = paper_luma_stats(&rgba);
+                        if std_dev >= 1.5 {
+                            normalize_paper_rgba(&mut rgba);
+                            loaded_parts.push("paper(vanilla)".to_string());
+                            return (w, h, rgba);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    loaded_parts.push("paper(proc)".to_string());
+    synthesize_parchment_tile(512)
+}
+
+fn vic2_river_index_weight(idx: u8) -> u8 {
+    // Paradox rivers.bmp palette: 0/1 = source/confluence dots, 2..=15 = thin -> wide stream, 254/255 = sea/land
+    match idx {
+        2 => 145,
+        3 | 4 => 185,
+        5..=7 => 220,
+        8..=15 => 255,
+        _ => 0,
+    }
+}
+
 fn extract_river_mask(path: &Path, w: u32, h: u32, flip_y: bool) -> Vec<u8> {
+    // Read raw 8-bit indexed rivers.bmp cleanly at target resolution WITHOUT 3x3 box dilation
+    // so 1px tributaries stay razor-thin instead of turning into thick worms.
+    if let Ok(all) = std::fs::read(path) {
+        if all.len() >= 54 && &all[0..2] == b"BM" {
+            let data_offset = u32::from_le_bytes(all[10..14].try_into().unwrap_or([0; 4])) as usize;
+            let dib_w = i32::from_le_bytes(all[18..22].try_into().unwrap_or([0; 4]));
+            let dib_h = i32::from_le_bytes(all[22..26].try_into().unwrap_or([0; 4]));
+            let bpp = u16::from_le_bytes(all[28..30].try_into().unwrap_or([0; 2]));
+            let comp = u32::from_le_bytes(all[30..34].try_into().unwrap_or([0; 4]));
+            if bpp == 8 && comp == 0 && dib_w > 0 && dib_h != 0 {
+                let sw = dib_w as usize;
+                let top_down = dib_h < 0;
+                let sh = dib_h.unsigned_abs() as usize;
+                let stride = (sw + 3) & !3;
+                if all.len() >= data_offset + stride * sh && w > 0 && h > 0 {
+                    let tw = w as usize;
+                    let th = h as usize;
+                    let mut out = vec![0u8; tw * th];
+                    out.par_chunks_mut(tw).enumerate().for_each(|(ty, row)| {
+                        let vy = ((ty * sh) / th).min(sh - 1);
+                        let bmp_row = if top_down ^ flip_y { vy } else { sh - 1 - vy };
+                        let rs = data_offset + bmp_row * stride;
+                        for tx in 0..tw {
+                            let vx = ((tx * sw) / tw).min(sw - 1);
+                            let idx = all[rs + vx];
+                            row[tx] = vic2_river_index_weight(idx);
+                        }
+                    });
+                    // 1-pass separable [1,2,1]/4 tent filter: turns 1px 90-degree river staircases into
+                    // smooth continuous anti-aliased streams while keeping width crisp (~1.3px).
+                    let mut tmp = vec![0u8; tw * th];
+                    tmp.par_chunks_mut(tw).enumerate().for_each(|(y, dst)| {
+                        let src = &out[y * tw..(y + 1) * tw];
+                        for x in 0..tw {
+                            let l = src[x.saturating_sub(1)] as u16;
+                            let c = src[x] as u16;
+                            let r = src[(x + 1).min(tw - 1)] as u16;
+                            let blurred = ((l + 2 * c + r + 2) >> 2) as u16;
+                            dst[x] = blurred.max(c).min(255) as u8;
+                        }
+                    });
+                    out.par_chunks_mut(tw).enumerate().for_each(|(y, dst)| {
+                        let y0 = y.saturating_sub(1) * tw;
+                        let y1 = y * tw;
+                        let y2 = (y + 1).min(th - 1) * tw;
+                        for x in 0..tw {
+                            let u = tmp[y0 + x] as u16;
+                            let c = tmp[y1 + x] as u16;
+                            let d = tmp[y2 + x] as u16;
+                            let blurred = ((u + 2 * c + d + 2) >> 2) as u16;
+                            dst[x] = blurred.max(c).min(255) as u8;
+                        }
+                    });
+                    return out;
+                }
+            }
+        }
+    }
+
     if let Ok(mut img) = load_dynamic_image_any(path) {
         if flip_y {
             img = img.flipv();
@@ -131,9 +336,11 @@ fn extract_river_mask(path: &Path, w: u32, h: u32, flip_y: bool) -> Vec<u8> {
             .map(|c| {
                 let is_white = c[0] > 238 && c[1] > 238 && c[2] > 238;
                 let is_magenta = c[0] > 225 && c[1] < 35 && c[2] > 225;
+                let is_green_src = c[0] < 30 && c[1] > 220 && c[2] < 30;
+                let is_red_src = c[0] > 220 && c[1] < 30 && c[2] < 30;
                 let is_black_sea = c[0] < 10 && c[1] < 10 && c[2] < 10;
-                if !is_white && !is_magenta && !is_black_sea {
-                    255
+                if !is_white && !is_magenta && !is_green_src && !is_red_src && !is_black_sea {
+                    210
                 } else {
                     0
                 }
@@ -142,6 +349,12 @@ fn extract_river_mask(path: &Path, w: u32, h: u32, flip_y: bool) -> Vec<u8> {
     } else {
         vec![0u8; (w * h) as usize]
     }
+}
+
+fn native_river_dims(map_w: usize, map_h: usize) -> (u32, u32) {
+    let rw = (map_w as u32).clamp(64, 8192);
+    let rh = (map_h as u32).clamp(64, 8192);
+    (rw, rh)
 }
 
 /// Reads an uncompressed 8-bit indexed BMP directly into raw palette indices resized cleanly with Nearest.
@@ -386,8 +599,14 @@ pub fn load_hoi4_3d_assets(
                 let d = (coast_dist[i] / 18.0).min(1.0);
                 let target_sea = water_level - 0.015 - d * 0.14;
                 *h = (*h).min(target_sea).clamp(0.02, water_level - 0.012);
-            } else if *h <= water_level + 0.012 {
-                *h = water_level + 0.014 + (coast_dist[i] * 0.002).min(0.03);
+            } else {
+                // Taper gently right at coastlines/lakes so land meets water_level cleanly with zero parallax gaps
+                let shore_t = (coast_dist[i] / 2.2).clamp(0.0, 1.0);
+                let min_h = water_level + 0.002 + shore_t * 0.014;
+                *h = (*h).max(min_h);
+                if shore_t < 1.0 {
+                    *h = water_level + (*h - water_level) * (0.15 + 0.85 * shore_t);
+                }
             }
         });
     }
@@ -420,11 +639,12 @@ pub fn load_hoi4_3d_assets(
     }
 
     let river_cands = ["rivers.bmp", "rivers.png"];
-    let rivers = if let Some((r_fp, src)) = style_engine.find_mod_first_with_source("hoi4", &river_cands, true) {
+    let (river_w, river_h) = native_river_dims(map_w, map_h);
+    let river_r8 = if let Some((r_fp, src)) = style_engine.find_mod_first_with_source("hoi4", &river_cands, true) {
         loaded_parts.push(format!("rivers({})", src));
-        extract_river_mask(&r_fp, tex_w, tex_h, flip)
+        extract_river_mask(&r_fp, river_w, river_h, flip)
     } else {
-        vec![0u8; (tex_w * tex_h) as usize]
+        vec![0u8; (river_w * river_h) as usize]
     };
 
     let mut normal_river_rgba = vec![0u8; (tex_w * tex_h * 4) as usize];
@@ -432,9 +652,11 @@ pub fn load_hoi4_3d_assets(
         .par_chunks_exact_mut(4)
         .enumerate()
         .for_each(|(i, out)| {
+            let x = (i % tex_w as usize) * river_w as usize / tex_w as usize;
+            let y = (i / tex_w as usize) * river_h as usize / tex_h as usize;
             out[0] = nx_ny[i][0];
             out[1] = nx_ny[i][1];
-            out[2] = rivers[i];
+            out[2] = if sea_tex[i] { 0 } else { river_r8[y * river_w as usize + x] };
             let foam = if sea_tex[i] {
                 ((1.0 - (coast_dist[i] / 6.0).min(1.0)) * 255.0) as u8
             } else {
@@ -473,15 +695,15 @@ pub fn load_hoi4_3d_assets(
         vec![26, 56, 86, 255].repeat((tex_w * tex_h) as usize)
     };
 
-    // 6. Wave Normal (fow_noise_0 gradient or clean multi-octave water normals)
+    // 6. Wave Normal (multi-octave water normals)
     let wave_w = 512u32;
     let wave_h = 512u32;
     let wave_normal_rgba = synthesize_ocean_wave_normal(512);
 
-    // 7. Sky/Environment Reflection (HOI4 reflection.dds)
+    // 7. Sky/Environment Reflection (HOI4 reflection.dds — never flip_y an env/sky texture)
     let refl_cands = ["reflection.dds", "fow_rgb_waterspec_a.dds"];
     let (extra_w, extra_h, extra_rgba) = if let Some((rf_fp, src)) = style_engine.find_mod_first_with_source("hoi4", &refl_cands, false) {
-        if let Ok(res) = load_native_rgba(&rf_fp, 1024, flip) {
+        if let Ok(res) = load_native_rgba(&rf_fp, 1024, false) {
             loaded_parts.push(format!("refl({})", src));
             res
         } else {
@@ -517,6 +739,12 @@ pub fn load_hoi4_3d_assets(
         extra_w,
         extra_h,
         extra_rgba,
+        vic2_sheet_w: 1,
+        vic2_sheet_h: 1,
+        vic2_sheet_rgba: vec![180, 180, 180, 255],
+        river_w,
+        river_h,
+        river_r8,
         status_summary: format!("HOI4 3D: {}", loaded_parts.join(", ")),
     }
 }
@@ -533,18 +761,66 @@ pub fn load_vic2_3d_assets(
     let flip = style_engine.flip_y;
     let mut loaded_parts = Vec::new();
 
+    let sea_tex = sample_sea_at_grid(sea_mask, map_w, map_h, tex_w as usize, tex_h as usize);
+    let coast_dist = compute_coast_distance(&sea_tex, tex_w as usize, tex_h as usize, 28);
+
+    // Pre-read terrain.bmp indices so we know EXACTLY which pixels were vanilla Vic2 sea (254) vs land (< 64)
+    let terrain_indices_res = style_engine
+        .find_mod_first_with_source("vic2", &["terrain.bmp"], true)
+        .and_then(|(t_fp, src)| {
+            try_read_bmp_indices_resized(&t_fp, tex_w, tex_h, flip).map(|idx| (idx, src))
+        });
+
     // 1. Land Colormap (Vic2 colormap.dds)
     let land_cands = ["colormap.dds", "colormap_political.dds", "colormap_no_shadow.dds", "colormap.png"];
-    let land_colormap_rgba = if let Some((l_fp, src)) = style_engine.find_mod_first_with_source("vic2", &land_cands, false) {
+    let mut land_colormap_rgba = if let Some((l_fp, src)) = style_engine.find_mod_first_with_source("vic2", &land_cands, false) {
         if let Ok(rgba) = load_resized_rgba(&l_fp, tex_w, tex_h, flip) {
             loaded_parts.push(format!("colormap({})", src));
             rgba
         } else {
-            vec![198, 184, 152, 255].repeat((tex_w * tex_h) as usize)
+            vec![198, 184, 152, 5].repeat((tex_w * tex_h) as usize)
         }
     } else {
-        vec![198, 184, 152, 255].repeat((tex_w * tex_h) as usize)
+        vec![198, 184, 152, 5].repeat((tex_w * tex_h) as usize)
     };
+    if sea_mask.is_some() {
+        let mut lsum = [0u64; 3];
+        let mut lcnt = 0u64;
+        for (i, px) in land_colormap_rgba.chunks_exact(4).enumerate() {
+            let v_is_land = terrain_indices_res
+                .as_ref()
+                .map(|(ind, _)| ind[i] < 64)
+                .unwrap_or(px[0] >= px[2]);
+            if !sea_tex[i] && v_is_land && (px[0] as u16 + px[1] as u16 + px[2] as u16) > 120 {
+                lsum[0] += px[0] as u64;
+                lsum[1] += px[1] as u64;
+                lsum[2] += px[2] as u64;
+                lcnt += 1;
+            }
+        }
+        let fallback_land = if lcnt > 0 {
+            [(lsum[0] / lcnt) as u8, (lsum[1] / lcnt) as u8, (lsum[2] / lcnt) as u8]
+        } else {
+            [148, 146, 112]
+        };
+        land_colormap_rgba.par_chunks_exact_mut(4).enumerate().for_each(|(i, px)| {
+            let v_is_sea = terrain_indices_res
+                .as_ref()
+                .map(|(ind, _)| ind[i] == 254)
+                .unwrap_or(px[2] > px[0].saturating_add(10) && px[0] < 95 && px[1] < 115);
+            // If user map has LAND here, never paint vanilla Vic2 ocean from colormap.dds
+            if !sea_tex[i] && v_is_sea {
+                px[0] = fallback_land[0];
+                px[1] = fallback_land[1];
+                px[2] = fallback_land[2];
+            }
+            px[3] = 5;
+        });
+    } else {
+        for px in land_colormap_rgba.chunks_exact_mut(4) {
+            px[3] = 5; // default plains index
+        }
+    }
 
     // 2. Water Colormap + tiled Vic2 water.dds surface texture
     let water_cands = ["colormap_water.dds", "colormap_water.png"];
@@ -558,8 +834,45 @@ pub fn load_vic2_3d_assets(
     } else {
         vec![44, 108, 134, 255].repeat((tex_w * tex_h) as usize)
     };
+    if sea_mask.is_some() {
+        let mut wsum = [0u64; 3];
+        let mut wcnt = 0u64;
+        for (i, px) in water_colormap_rgba.chunks_exact(4).enumerate() {
+            let lum = (px[0] as u16 * 77 + px[1] as u16 * 150 + px[2] as u16 * 29) >> 8;
+            let v_is_sea = terrain_indices_res
+                .as_ref()
+                .map(|(ind, _)| ind[i] == 254)
+                .unwrap_or(true);
+            if v_is_sea && px[2] > px[0].saturating_add(15) && px[0] < 90 && lum >= 24 && lum <= 130 {
+                wsum[0] += px[0] as u64;
+                wsum[1] += px[1] as u64;
+                wsum[2] += px[2] as u64;
+                wcnt += 1;
+            }
+        }
+        let fallback_sea = if wcnt > 0 {
+            [(wsum[0] / wcnt) as u8, (wsum[1] / wcnt) as u8, (wsum[2] / wcnt) as u8]
+        } else {
+            [53, 92, 117]
+        };
+        water_colormap_rgba.par_chunks_exact_mut(4).enumerate().for_each(|(i, px)| {
+            if sea_tex[i] {
+                let lum = (px[0] as u16 * 77 + px[1] as u16 * 150 + px[2] as u16 * 29) >> 8;
+                let v_is_land = terrain_indices_res
+                    .as_ref()
+                    .map(|(ind, _)| ind[i] != 254)
+                    .unwrap_or(false);
+                // If user map has SEA here, replace any vanilla Vic2 land/shallow-shelf pixels in colormap_water.dds
+                if v_is_land || px[0] > 90 || px[0].saturating_add(12) >= px[2] || lum < 24 || lum > 135 {
+                    px[0] = fallback_sea[0];
+                    px[1] = fallback_sea[1];
+                    px[2] = fallback_sea[2];
+                }
+            }
+        });
+    }
     if let Some((wt_fp, _)) = style_engine.find_mod_first_with_source("vic2", &["water.dds", "water.png"], false) {
-        if let Ok((ww, wh, wt_rgba)) = load_native_rgba(&wt_fp, 1024, flip) {
+        if let Ok((ww, wh, wt_rgba)) = load_native_rgba(&wt_fp, 1024, false) {
             let ww_u = ww as usize;
             let wh_u = wh as usize;
             let tw_u = tex_w as usize;
@@ -584,8 +897,6 @@ pub fn load_vic2_3d_assets(
     }
 
     // 3. Elevation: use heightmap if a Vic2 mod provides one, else build true terrain-type 3D relief from terrain.bmp indices!
-    let sea_tex = sample_sea_at_grid(sea_mask, map_w, map_h, tex_w as usize, tex_h as usize);
-    let coast_dist = compute_coast_distance(&sea_tex, tex_w as usize, tex_h as usize, 28);
 
     let mut height_tex = vec![0.32f32; (tex_w * tex_h) as usize];
     if let Some((h_fp, src)) = style_engine.find_mod_first_with_source("vic2", &["heightmap.bmp", "heightmap.png"], true) {
@@ -602,9 +913,60 @@ pub fn load_vic2_3d_assets(
             height_tex = resized.into_raw().into_iter().map(|v| v as f32 / 255.0).collect();
             loaded_parts.push(format!("heightmap({})", src));
         }
-    } else if let Some((t_fp, src)) = style_engine.find_mod_first_with_source("vic2", &["terrain.bmp"], true) {
-        if let Some(indices) = try_read_bmp_indices_resized(&t_fp, tex_w, tex_h, flip) {
+    } else if let Some((indices, src)) = terrain_indices_res.as_ref() {
             loaded_parts.push(format!("terrain_relief({})", src));
+            // Encode valid terrain sheet indices (0..=63); replace PTI (64..=253|255) with plains (5)
+            // and mark ocean (254) as 255 sentinel, then dilate adjacent land indices into coastal ocean pixels
+            // so the 4-corner bilinear sample on coastlines never blends gray/purple tile 63.
+            let tw_u = tex_w as usize;
+            let th_u = tex_h as usize;
+            let mut clean_idx: Vec<u8> = indices
+                .iter()
+                .map(|&idx| {
+                    if idx < 64 {
+                        idx
+                    } else if idx == 254 {
+                        255
+                    } else {
+                        5
+                    }
+                })
+                .collect();
+            for _ in 0..3 {
+                let prev = clean_idx.clone();
+                let mut changed = false;
+                for y in 0..th_u {
+                    for x in 0..tw_u {
+                        let p = y * tw_u + x;
+                        if prev[p] != 255 {
+                            continue;
+                        }
+                        let mut found = 255u8;
+                        for (nx, ny) in [
+                            (x.saturating_sub(1), y),
+                            ((x + 1).min(tw_u - 1), y),
+                            (x, y.saturating_sub(1)),
+                            (x, (y + 1).min(th_u - 1)),
+                        ] {
+                            let cand = prev[ny * tw_u + nx];
+                            if cand < 64 {
+                                found = cand;
+                                break;
+                            }
+                        }
+                        if found < 64 {
+                            clean_idx[p] = found;
+                            changed = true;
+                        }
+                    }
+                }
+                if !changed {
+                    break;
+                }
+            }
+            for (i, &cidx) in clean_idx.iter().enumerate() {
+                land_colormap_rgba[i * 4 + 3] = if cidx < 64 { cidx } else { 5 };
+            }
             height_tex.par_iter_mut().enumerate().for_each(|(i, h)| {
                 let idx = indices[i];
                 // Victoria 2 terrain.txt category index mapping
@@ -613,7 +975,7 @@ pub fn load_vic2_3d_assets(
                     16..=19 => 0.56,                      // hills
                     12..=15 | 20..=23 | 40..=43 => 0.39,  // forest / woods / jungle
                     44..=47 => 0.28,                      // marsh
-                    64..=255 => 0.14,                     // PTI / water / extra
+                    64..=255 => if sea_mask.is_some() && !sea_tex[i] { 0.34 } else { 0.14 }, // reclaimed land vs ocean
                     _ => 0.34,                            // plains / farmlands / steppe / desert / arctic
                 };
                 // Modulate subtly with Vic2 colormap detail so ridges/valleys have organic variation
@@ -621,17 +983,18 @@ pub fn load_vic2_3d_assets(
                 *h = base_h + (cr - 0.5) * 0.08;
             });
             smooth_grid(&mut height_tex, tex_w as usize, tex_h as usize, 3);
-        }
     }
 
-    // Clamp cleanly against sea_mask and add gentle continental interior rise
+    // Clamp cleanly against sea_mask and taper smoothly right at shores/lakes so land meets water_level seamlessly
     height_tex.par_iter_mut().enumerate().for_each(|(i, h)| {
         if sea_tex[i] {
             let d = (coast_dist[i] / 18.0).min(1.0);
             *h = (water_level - 0.014 - d * 0.14).clamp(0.02, water_level - 0.012);
         } else {
             let inland = (coast_dist[i] / 24.0).min(1.0) * 0.06;
-            *h = (*h + inland).max(water_level + 0.016).min(0.99);
+            let raw_h = (*h + inland).max(water_level + 0.016).min(0.99);
+            let shore_t = (coast_dist[i] / 2.2).clamp(0.0, 1.0);
+            *h = water_level + (raw_h - water_level) * (0.15 + 0.85 * shore_t);
         }
     });
 
@@ -645,13 +1008,14 @@ pub fn load_vic2_3d_assets(
     }
     smooth_grid(&mut height_grid, mesh_w as usize, mesh_h as usize, 1);
 
-    // 4. Computed Slope Normals + Vic2 Rivers + Coast Surf
+    // 4. Computed Slope Normals + Native Vic2 Rivers + Coast Surf
     let normals = build_normals_from_height(&height_tex, tex_w as usize, tex_h as usize, 24.0);
-    let rivers = if let Some((r_fp, src)) = style_engine.find_mod_first_with_source("vic2", &["rivers.bmp", "rivers.png"], true) {
+    let (river_w, river_h) = native_river_dims(map_w, map_h);
+    let river_r8 = if let Some((r_fp, src)) = style_engine.find_mod_first_with_source("vic2", &["rivers.bmp", "rivers.png"], true) {
         loaded_parts.push(format!("rivers({})", src));
-        extract_river_mask(&r_fp, tex_w, tex_h, flip)
+        extract_river_mask(&r_fp, river_w, river_h, flip)
     } else {
-        vec![0u8; (tex_w * tex_h) as usize]
+        vec![0u8; (river_w * river_h) as usize]
     };
 
     let mut normal_river_rgba = vec![0u8; (tex_w * tex_h * 4) as usize];
@@ -659,9 +1023,11 @@ pub fn load_vic2_3d_assets(
         .par_chunks_exact_mut(4)
         .enumerate()
         .for_each(|(i, out)| {
+            let x = (i % tex_w as usize) * river_w as usize / tex_w as usize;
+            let y = (i / tex_w as usize) * river_h as usize / tex_h as usize;
             out[0] = normals[i][0];
             out[1] = normals[i][1];
-            out[2] = rivers[i];
+            out[2] = if sea_tex[i] { 0 } else { river_r8[y * river_w as usize + x] };
             let foam = if sea_tex[i] {
                 ((1.0 - (coast_dist[i] / 7.0).min(1.0)) * 255.0) as u8
             } else {
@@ -670,9 +1036,10 @@ pub fn load_vic2_3d_assets(
             out[3] = foam;
         });
 
-    // 5. Real Vic2 Sea Normal (`sea_normal.dds`)
-    let (wave_w, wave_h, wave_normal_rgba) = if let Some((sn_fp, src)) = style_engine.find_mod_first_with_source("vic2", &["sea_normal.dds", "water_normal.dds"], false) {
-        if let Ok(res) = load_native_rgba(&sn_fp, 1024, flip) {
+    // 5. Real Vic2 Sea Normal (`sea_normal.dds`) + Shore surf (`shore.tga` / `shore_alpha.tga`)
+    // Tiling normal/surf textures MUST NEVER be vertically flipped by world `flip_y`.
+    let (wave_w, wave_h, mut wave_normal_rgba) = if let Some((sn_fp, src)) = style_engine.find_mod_first_with_source("vic2", &["sea_normal.dds", "water_normal.dds"], false) {
+        if let Ok(res) = load_native_rgba(&sn_fp, 1024, false) {
             loaded_parts.push(format!("sea_normal({})", src));
             res
         } else {
@@ -681,21 +1048,43 @@ pub fn load_vic2_3d_assets(
     } else {
         (512, 512, synthesize_ocean_wave_normal(512))
     };
+    if let Some((sh_fp, src)) = style_engine.find_mod_first_with_source("vic2", &["shore.tga", "shore.dds"], false) {
+        if let Ok((sw, sh, sh_rgba)) = load_native_rgba(&sh_fp, 256, false) {
+            let sw_u = sw as usize;
+            let sh_u = sh as usize;
+            let ww_u = wave_w as usize;
+            if sw_u > 0 && sh_u > 0 {
+                wave_normal_rgba
+                    .par_chunks_exact_mut(4)
+                    .enumerate()
+                    .for_each(|(i, dst)| {
+                        let sx = (i % ww_u) % sw_u;
+                        let sy = (i / ww_u) % sh_u;
+                        let so = (sy * sw_u + sx) * 4;
+                        let lum = (sh_rgba[so] as u32 * 77 + sh_rgba[so + 1] as u32 * 150 + sh_rgba[so + 2] as u32 * 29) >> 8;
+                        dst[3] = lum.min(255) as u8;
+                    });
+                loaded_parts.push(format!("shore({})", src));
+            }
+        }
+    }
 
-    // 6. Vic2 Cartographic Paper Tile (`map_overlay_tile.dds`)
-    let paper_cands = ["map_overlay_tile.dds", "map_overlay_tile.tga", "overlay_tile.dds", "overlay_tile.png"];
-    let (extra_w, extra_h, extra_rgba) = if let Some((p_fp, src)) = style_engine
-        .find_mod_first_with_source("vic2", &paper_cands, false)
-        .or_else(|| style_engine.find_mod_first_with_source("vic2", &paper_cands, true))
-    {
-        if let Ok(res) = load_native_rgba(&p_fp, 1024, flip) {
-            loaded_parts.push(format!("paper({})", src));
+    // 6. Vic2 Cartographic Paper Tile (`map_overlay_tile.dds`) — repeating tile, never flip_y
+    let (extra_w, extra_h, extra_rgba) = load_vic2_paper_tile(style_engine, &mut loaded_parts);
+
+    // 7. Vic2 8x8 Terrain Texture Sheet (`texturesheet.tga` / `texturesheet.dds`)
+    // CRITICAL: `texturesheet` is an 8x8 row-major lookup atlas (`idx 0..63`, row 0 = arctic, row 6 = desert)
+    // and MUST NEVER be flipped by world `flip_y`!
+    let sheet_cands = ["texturesheet.tga", "texturesheet.dds", "texturesheet2.tga"];
+    let (vic2_sheet_w, vic2_sheet_h, vic2_sheet_rgba) = if let Some((ts_fp, src)) = style_engine.find_mod_first_with_source("vic2", &sheet_cands, false) {
+        if let Ok(res) = load_native_rgba(&ts_fp, 2048, false) {
+            loaded_parts.push(format!("sheet({})", src));
             res
         } else {
-            (64, 64, vec![210, 200, 182, 255].repeat(64 * 64))
+            (1, 1, vec![180, 180, 180, 255])
         }
     } else {
-        (64, 64, vec![210, 200, 182, 255].repeat(64 * 64))
+        (1, 1, vec![180, 180, 180, 255])
     };
 
     Assets3dGpuData {
@@ -724,6 +1113,12 @@ pub fn load_vic2_3d_assets(
         extra_w,
         extra_h,
         extra_rgba,
+        vic2_sheet_w,
+        vic2_sheet_h,
+        vic2_sheet_rgba,
+        river_w,
+        river_h,
+        river_r8,
         status_summary: format!("Vic2 3D: {}", loaded_parts.join(", ")),
     }
 }
@@ -818,6 +1213,12 @@ pub fn load_clean_3d_assets(
         extra_w: 64,
         extra_h: 64,
         extra_rgba: vec![120, 165, 210, 255].repeat(64 * 64),
+        vic2_sheet_w: 1,
+        vic2_sheet_h: 1,
+        vic2_sheet_rgba: vec![180, 180, 180, 255],
+        river_w: 1,
+        river_h: 1,
+        river_r8: vec![0],
         status_summary: "Стандартный 3D рельеф".to_string(),
     }
 }

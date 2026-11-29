@@ -253,50 +253,52 @@ pub fn prepare_layer_from_file(
 ) -> Result<MapLayer, String> {
     let img = image::open(path)
         .map_err(|e| format!("Ошибка открытия слоя {:?}: {}", path, e))?
-        .into_rgb8();
-    let resized = if img.dimensions() != (w as u32, h as u32) {
+        .into_rgba8();
+    let resized_rgba = if img.dimensions() != (w as u32, h as u32) {
         image::imageops::resize(&img, w as u32, h as u32, FilterType::Nearest)
     } else {
         img
     };
-    let raw_arr = resized.clone().into_raw();
-    let base_ref = if layer_type == "provinces" { base_arr_prov } else { base_arr_reg };
+    let n_px = w * h;
+    let has_alpha = resized_rgba.pixels().any(|p| p[3] < 250);
+    let mut raw_arr = Vec::with_capacity(n_px * 3);
+    for p in resized_rgba.pixels() {
+        raw_arr.extend_from_slice(&[p[0], p[1], p[2]]);
+    }
+    let resized = image::RgbImage::from_raw(w as u32, h as u32, raw_arr.clone())
+        .unwrap_or_else(|| image::RgbImage::new(w as u32, h as u32));
+    let _ = (base_arr_prov, base_arr_reg, sea_color_rgb);
 
     let c0 = [raw_arr[0], raw_arr[1], raw_arr[2]];
-    let tr = [(w - 1) * 3];
-    let bl = [((h - 1) * w) * 3];
-    let br = [(h * w - 1) * 3];
+    let tr = (w - 1) * 3;
+    let bl = ((h - 1) * w) * 3;
+    let br = (h * w - 1) * 3;
     let other_corners = [
-        [raw_arr[tr[0]], raw_arr[tr[0] + 1], raw_arr[tr[0] + 2]],
-        [raw_arr[bl[0]], raw_arr[bl[0] + 1], raw_arr[bl[0] + 2]],
-        [raw_arr[br[0]], raw_arr[br[0] + 1], raw_arr[br[0] + 2]],
+        [raw_arr[tr], raw_arr[tr + 1], raw_arr[tr + 2]],
+        [raw_arr[bl], raw_arr[bl + 1], raw_arr[bl + 2]],
+        [raw_arr[br], raw_arr[br + 1], raw_arr[br + 2]],
     ];
-    let base_c0 = if base_ref.len() >= 3 {
-        Some([base_ref[0], base_ref[1], base_ref[2]])
-    } else {
-        None
-    };
 
-    let n_px = w * h;
-    let mut bg_cnt = 0usize;
-    let mut same_as_bg = vec![false; n_px];
-    for i in 0..n_px {
-        let o = i * 3;
-        if raw_arr[o] == c0[0] && raw_arr[o + 1] == c0[1] && raw_arr[o + 2] == c0[2] {
-            same_as_bg[i] = true;
-            bg_cnt += 1;
+    let layer_mask = if has_alpha {
+        resized_rgba.pixels().map(|p| p[3] >= 128).collect()
+    } else {
+        let mut bg_cnt = 0usize;
+        let mut same_as_bg = vec![false; n_px];
+        for i in 0..n_px {
+            let o = i * 3;
+            if raw_arr[o] == c0[0] && raw_arr[o + 1] == c0[1] && raw_arr[o + 2] == c0[2] {
+                same_as_bg[i] = true;
+                bg_cnt += 1;
+            }
         }
-    }
-    let bg_frac = bg_cnt as f64 / n_px.max(1) as f64;
-    let is_bg_transparent = c0 == [0, 0, 0]
-        || c0 == [255, 255, 255]
-        || sea_color_rgb == Some(c0)
-        || (bg_frac > 0.15 && (other_corners.contains(&c0) || base_c0 == Some(c0)));
-
-    let layer_mask = if is_bg_transparent {
-        same_as_bg.into_iter().map(|b| !b).collect()
-    } else {
-        vec![true; n_px]
+        let bg_frac = bg_cnt as f64 / n_px.max(1) as f64;
+        // Only treat corner color as transparent cutout for sparse patches (>88% solid background);
+        // full maps (which have white/black/blue oceans) stay opaque so the underlying map never bleeds through.
+        if bg_frac > 0.88 && other_corners.contains(&c0) {
+            same_as_bg.into_iter().map(|b| !b).collect()
+        } else {
+            vec![true; n_px]
+        }
     };
 
     let thumb_img = image::imageops::resize(&resized, 36, 24, FilterType::Nearest);
@@ -358,6 +360,7 @@ pub fn rebuild_province_layer_data(
     let old_sea_pids = sea_pids.clone();
 
     let mut composite_p = map_data.base_arr_provincial.clone();
+    let mut prov_layer_covered = vec![false; n_px];
     for l in province_layers {
         if l.enabled && l.raw_arr.len() == n_px * 3 && l.layer_mask.len() == n_px {
             for i in 0..n_px {
@@ -366,6 +369,7 @@ pub fn rebuild_province_layer_data(
                     composite_p[o] = l.raw_arr[o];
                     composite_p[o + 1] = l.raw_arr[o + 1];
                     composite_p[o + 2] = l.raw_arr[o + 2];
+                    prov_layer_covered[i] = true;
                 }
             }
         }
@@ -576,11 +580,16 @@ pub fn rebuild_province_layer_data(
             None
         };
 
-        let mut is_sea = old_pid.as_ref().map(|p| old_sea_pids.contains(p)).unwrap_or(false)
-            || old_sea_pids.contains(&parent_pid)
-            || old_sea_pids.contains(&pid);
-        if !is_sea {
-            if let Some(srgb) = sea_color_rgb {
+        let covered_by_layer = prov_layer_covered.get(f_px).copied().unwrap_or(false);
+        let is_sea = if covered_by_layer {
+            sea_color_rgb.map(|srgb| p_rgb == srgb).unwrap_or(false)
+        } else {
+            let from_old = old_pid.as_ref().map(|p| old_sea_pids.contains(p)).unwrap_or(false)
+                || old_sea_pids.contains(&parent_pid)
+                || old_sea_pids.contains(&pid);
+            if from_old {
+                true
+            } else if let Some(srgb) = sea_color_rgb {
                 if map_data.arr_countries_initial.len() == n_px * 3 && (cx as usize) < w && (cy as usize) < h {
                     let co = (cy as usize * w + cx as usize) * 3;
                     let init_rgb = [
@@ -588,12 +597,14 @@ pub fn rebuild_province_layer_data(
                         map_data.arr_countries_initial[co + 1],
                         map_data.arr_countries_initial[co + 2],
                     ];
-                    if init_rgb == srgb {
-                        is_sea = true;
-                    }
+                    init_rgb == srgb
+                } else {
+                    false
                 }
+            } else {
+                false
             }
-        }
+        };
         if is_sea {
             new_sea_pids.insert(pid.clone());
         }

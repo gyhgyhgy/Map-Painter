@@ -1090,6 +1090,7 @@ pub fn render_bbox_slice(
         bbox,
         fast_mode,
         true,
+        true,
     )
 }
 
@@ -1103,6 +1104,7 @@ pub fn render_bbox_slice_ex(
     bbox: Option<[usize; 4]>,
     fast_mode: bool,
     apply_2d_style: bool,
+    apply_raster_borders: bool,
 ) -> Vec<u8> {
     let w = map_data.width;
     let h = map_data.height;
@@ -1249,7 +1251,7 @@ pub fn render_bbox_slice_ex(
     }
 
     // 4. Province grid
-    if !fast_mode && (opts.show_province_borders || is_outline) && !caches.prov_border_indices.is_empty() {
+    if apply_raster_borders && !fast_mode && (opts.show_province_borders || is_outline) && !caches.prov_border_indices.is_empty() {
         for_each_in_bbox(&caches.prov_border_indices, min_flat, max_flat, w, mx0, my0, mx1, my1, sub_w, |so| {
             let o = so * 3;
             if is_outline {
@@ -1272,7 +1274,7 @@ pub fn render_bbox_slice_ex(
     }
 
     // 5. Region borders
-    if !fast_mode && (opts.show_region_borders || is_outline || is_regional) && !caches.reg_border_indices.is_empty() {
+    if apply_raster_borders && !fast_mode && (opts.show_region_borders || is_outline || is_regional) && !caches.reg_border_indices.is_empty() {
         let factor: u32 = if is_regional { 115 } else { 128 };
         for_each_in_bbox(&caches.reg_border_indices, min_flat, max_flat, w, mx0, my0, mx1, my1, sub_w, |so| {
             let o = so * 3;
@@ -1296,7 +1298,7 @@ pub fn render_bbox_slice_ex(
     }
 
     // 6. Internal borders
-    if !fast_mode && opts.show_internal_borders && !caches.int_border_indices.is_empty() {
+    if apply_raster_borders && !fast_mode && opts.show_internal_borders && !caches.int_border_indices.is_empty() {
         for_each_in_bbox(&caches.int_border_indices, min_flat, max_flat, w, mx0, my0, mx1, my1, sub_w, |so| {
             let o = so * 3;
             if is_outline {
@@ -1319,12 +1321,12 @@ pub fn render_bbox_slice_ex(
     }
 
     // 7. Shadows
-    if opts.show_shadows && (is_political || is_outline) {
+    if apply_2d_style && opts.show_shadows && (is_political || is_outline) {
         apply_shadows_to_buffer(&mut buf, map_data, sea_mask, opts, style_engine, caches, bbox);
     }
 
     // 8. External 1px borders
-    if (opts.show_borders || is_outline) && !caches.ext_border_indices.is_empty() {
+    if apply_raster_borders && (opts.show_borders || is_outline) && !caches.ext_border_indices.is_empty() {
         let bc = opts.border_color_rgb;
         for_each_in_bbox(&caches.ext_border_indices, min_flat, max_flat, w, mx0, my0, mx1, my1, sub_w, |so| {
             let o = so * 3;

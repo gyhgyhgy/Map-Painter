@@ -288,6 +288,8 @@ impl MapPainterApp {
             ui.separator();
 
             if ui.toggle_value(&mut self.render_opts.show_paper_texture, "📜 Бумага").changed() {
+                self.style_engine.vic2_paper = self.render_opts.show_paper_texture;
+                self.render_3d.vic2.use_paper = self.render_opts.show_paper_texture;
                 self.invalidate_render_cache();
             }
             if ui.toggle_value(&mut self.render_opts.show_water_texture, "🌊 Вода").changed() {
@@ -334,6 +336,10 @@ impl MapPainterApp {
             let h4_active = is_3d && self.style_engine.style_mode == "hoi4";
             if ui.selectable_label(h4_active, "🎖️ HOI4 3D").on_hover_text("Запустить 3D-режим Hearts of Iron IV").clicked() {
                 self.set_3d_mode(true, Some("hoi4"));
+            }
+            if ui.button("🔄 Синхр. с игрой").on_hover_text("Загрузить оригинальные провинции, города и границы из игры/мода").clicked() {
+                let target_mode = if self.style_engine.style_mode == "vic2" { "vic2" } else { "hoi4" };
+                self.sync_with_game_map(target_mode);
             }
             if ui.button("🗺️ Шаблоны").clicked() {
                 self.templates.open = true;
@@ -541,26 +547,35 @@ impl MapPainterApp {
                     .map(|s| s.0)
                     .unwrap_or(0);
 
-                // Refresh active flag preview texture if needed
+                // Refresh active flag preview texture IN PLACE without dropping TextureHandle mid-frame
                 if let Some(ref cid) = self.active_country_id {
                     if let Some(fimg) = self.map_data.country_flags.get(cid) {
                         let need = self.active_flag_preview_tex.as_ref().map(|(k, _)| k != cid).unwrap_or(true);
                         if need {
                             let thumb = image::imageops::resize(fimg, 36, 24, image::imageops::FilterType::Triangle);
                             let pixels: Vec<Color32> = thumb.pixels().map(|p| Color32::from_rgb(p[0], p[1], p[2])).collect();
-                            let tex = ctx.load_texture("active_flag_prev", ColorImage { size: [36, 24], pixels }, TextureOptions::LINEAR);
-                            self.active_flag_preview_tex = Some((cid.clone(), tex));
+                            let cimg = ColorImage { size: [36, 24], pixels };
+                            if let Some((ref mut prev_cid, ref mut tex)) = self.active_flag_preview_tex {
+                                tex.set(cimg, TextureOptions::LINEAR);
+                                *prev_cid = cid.clone();
+                            } else {
+                                let tex = ctx.load_texture("active_flag_prev", cimg, TextureOptions::LINEAR);
+                                self.active_flag_preview_tex = Some((cid.clone(), tex));
+                            }
                         }
-                    } else {
-                        self.active_flag_preview_tex = None;
+                    } else if let Some((ref mut prev_cid, _)) = self.active_flag_preview_tex {
+                        prev_cid.clear();
                     }
-                } else {
-                    self.active_flag_preview_tex = None;
+                } else if let Some((ref mut prev_cid, _)) = self.active_flag_preview_tex {
+                    prev_cid.clear();
                 }
 
                 ui.horizontal(|ui| {
-                    if let Some((_, ref tex)) = self.active_flag_preview_tex {
-                        ui.image((tex.id(), Vec2::new(36.0, 24.0)));
+                    let has_flag = self.active_country_id.as_ref().map(|c| self.map_data.country_flags.contains_key(c)).unwrap_or(false);
+                    if has_flag {
+                        if let Some((_, ref tex)) = self.active_flag_preview_tex {
+                            ui.image((tex.id(), Vec2::new(36.0, 24.0)));
+                        }
                     }
                     ui.label(egui::RichText::new(format!("Провинций: {}", owned_cnt)).size(11.0));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -621,18 +636,22 @@ impl MapPainterApp {
 
                 let tab = self.active_layer_tab;
                 let mut toggle_lid: Option<String> = None;
+                let mut toggle_mask_lid: Option<String> = None;
                 let mut merge_lid: Option<String> = None;
                 let mut remove_lid: Option<String> = None;
 
-                let layers_snapshot: Vec<(String, String, bool, Vec<u8>, usize, usize)> = {
+                let layers_snapshot: Vec<(String, String, bool, bool, Vec<u8>, usize, usize)> = {
                     let list = if tab == LayerTab::Provinces { &self.province_layers } else { &self.region_layers };
                     list.iter()
                         .rev()
-                        .map(|l| (l.id.clone(), l.name.clone(), l.enabled, l.thumb_rgba.clone(), l.thumb_w, l.thumb_h))
+                        .map(|l| {
+                            let has_holes = l.layer_mask.iter().any(|&m| !m);
+                            (l.id.clone(), l.name.clone(), l.enabled, has_holes, l.thumb_rgba.clone(), l.thumb_w, l.thumb_h)
+                        })
                         .collect()
                 };
 
-                for (lid, lname, enabled, thumb_rgba, tw, th) in layers_snapshot {
+                for (lid, lname, enabled, has_holes, thumb_rgba, tw, th) in layers_snapshot {
                     if !self.layer_thumbs.contains_key(&lid) && !thumb_rgba.is_empty() {
                         let img = ColorImage::from_rgba_unmultiplied([tw, th], &thumb_rgba);
                         let tex = ctx.load_texture(format!("layer_thumb_{}", lid), img, TextureOptions::NEAREST);
@@ -654,6 +673,15 @@ impl MapPainterApp {
                             if ui.button("⬇").on_hover_text("Слить с основной картой").clicked() {
                                 merge_lid = Some(lid.clone());
                             }
+                            let mask_icon = if has_holes { "🪟" } else { "⬛" };
+                            let mask_tip = if has_holes {
+                                "Прозрачный фон (клик: перекрыть карту полностью)"
+                            } else {
+                                "Полное перекрытие (клик: сделать цвет угла прозрачным)"
+                            };
+                            if ui.button(mask_icon).on_hover_text(mask_tip).clicked() {
+                                toggle_mask_lid = Some(lid.clone());
+                            }
                         });
                     });
                 }
@@ -662,6 +690,23 @@ impl MapPainterApp {
                     let list = if tab == LayerTab::Provinces { &mut self.province_layers } else { &mut self.region_layers };
                     if let Some(l) = list.iter_mut().find(|x| x.id == lid) {
                         l.enabled = !l.enabled;
+                    }
+                    self.rebuild_layers();
+                }
+                if let Some(lid) = toggle_mask_lid {
+                    let list = if tab == LayerTab::Provinces { &mut self.province_layers } else { &mut self.region_layers };
+                    if let Some(l) = list.iter_mut().find(|x| x.id == lid) {
+                        let has_holes = l.layer_mask.iter().any(|&m| !m);
+                        if has_holes {
+                            l.layer_mask.fill(true);
+                        } else if l.raw_arr.len() >= 3 {
+                            let c0 = [l.raw_arr[0], l.raw_arr[1], l.raw_arr[2]];
+                            for (i, px) in l.raw_arr.chunks_exact(3).enumerate() {
+                                if i < l.layer_mask.len() {
+                                    l.layer_mask[i] = px != c0;
+                                }
+                            }
+                        }
                     }
                     self.rebuild_layers();
                 }
@@ -702,6 +747,35 @@ impl MapPainterApp {
                     ui.label("🔍");
                     ui.text_edit_singleline(&mut self.country_search);
                 });
+                let empty_cnt = self
+                    .sorted_countries
+                    .iter()
+                    .filter(|cid| {
+                        let (owned, occ) = self.country_stats.get(*cid).copied().unwrap_or((0, 0));
+                        owned == 0 && occ == 0
+                    })
+                    .count();
+                let mut do_purge_empty = false;
+                let mut delete_cid: Option<String> = None;
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(4.0, 3.0);
+                    let purge_lbl = format!("🧹 Удалить пустые ({})", empty_cnt);
+                    if ui
+                        .add_enabled(empty_cnt > 0, egui::Button::new(purge_lbl))
+                        .on_hover_text("Удалить из списка все страны, которых уже нет на карте (0 провинций)")
+                        .clicked()
+                    {
+                        do_purge_empty = true;
+                    }
+                    let sel_cid = self.inspector_selected_cid.clone().or_else(|| self.active_country_id.clone());
+                    if ui
+                        .add_enabled(sel_cid.is_some(), egui::Button::new("🗑️ Удалить"))
+                        .on_hover_text("Удалить выбранную страну")
+                        .clicked()
+                    {
+                        delete_cid = sel_cid;
+                    }
+                });
                 let filter_q = self.country_search.to_lowercase();
                 let mut select_cid: Option<String> = None;
                 let mut rename_cid: Option<String> = None;
@@ -709,7 +783,6 @@ impl MapPainterApp {
                 let mut flag_cid: Option<String> = None;
                 let mut remove_flag_cid: Option<String> = None;
                 let mut unvassal_cid: Option<String> = None;
-                let mut delete_cid: Option<String> = None;
 
                 egui::ScrollArea::vertical().id_salt("countries_scroll").show(ui, |ui| {
                     for cid in &self.sorted_countries {
@@ -731,7 +804,13 @@ impl MapPainterApp {
                         let row_resp = ui.horizontal(|ui| {
                             let (rect, _) = ui.allocate_exact_size(Vec2::new(14.0, 14.0), Sense::hover());
                             ui.painter().rect_filled(rect, 2.0, Color32::from_rgb(rgb[0], rgb[1], rgb[2]));
-                            ui.selectable_label(is_active || is_sel, egui::RichText::new(lbl).size(11.5))
+                            let lbl_resp = ui.selectable_label(is_active || is_sel, egui::RichText::new(lbl).size(11.5));
+                            if owned == 0 && occ == 0 {
+                                if ui.small_button("🗑️").on_hover_text("Удалить страну (нет на карте)").clicked() {
+                                    delete_cid = Some(cid.clone());
+                                }
+                            }
+                            lbl_resp
                         });
                         let resp = row_resp.inner;
                         if resp.clicked() {
@@ -793,6 +872,9 @@ impl MapPainterApp {
                 }
                 if let Some(cid) = delete_cid {
                     self.delete_country_by_id(&cid);
+                }
+                if do_purge_empty {
+                    self.purge_empty_countries();
                 }
             }
             RightTab::Journal => {
@@ -1215,7 +1297,7 @@ impl MapPainterApp {
             profile,
             show_water,
             water_tint_rgb,
-            self.style_engine.vic2_paper,
+            self.render_3d.vic2.use_paper || self.style_engine.vic2_paper,
             self.render_3d.animated_water,
             self.style_engine.hoi4_border_glow,
             self.render_3d.fog_strength,
@@ -1223,6 +1305,7 @@ impl MapPainterApp {
             self.sea_mask.is_some(),
             self.render_opts.border_color_rgb,
             show_ext_borders,
+            &self.render_3d.vic2,
             self.render_3d.start_time.elapsed().as_secs_f32(),
         );
         let target_format = self
@@ -1377,6 +1460,8 @@ impl MapPainterApp {
 
         // 6. Compact Floating 3D Control HUD
         let hud_pos = avail.min + Vec2::new(10.0, 10.0);
+        let mut trigger_3d_export = false;
+        let mut trigger_3d_flat_export = false;
         egui::Area::new(egui::Id::new("hud_3d_overlay"))
             .fixed_pos(hud_pos)
             .order(egui::Order::Foreground)
@@ -1404,6 +1489,25 @@ impl MapPainterApp {
                             if ui.button("🏔️ Горизонт").clicked() {
                                 self.render_3d.camera.pitch_deg = 24.0;
                             }
+                            ui.separator();
+                            let res_lbl = match self.export_modal.export_3d_res {
+                                0 => "Окно",
+                                1 => "FHD",
+                                3 => "4K",
+                                _ => "2K",
+                            };
+                            if ui.button(res_lbl).on_hover_text("Разрешение 3D PNG (клик — сменить)").clicked() {
+                                self.export_modal.export_3d_res = (self.export_modal.export_3d_res + 1) % 4;
+                            }
+                            if ui.button("📸 3D PNG").on_hover_text("Экспортировать текущий 3D-вид в PNG (как скриншот из игры)").clicked() {
+                                trigger_3d_export = true;
+                            }
+                            if ui.button("🗺️ Карта 3D").on_hover_text("Экспортировать ВСЮ плоскую карту целиком в 3D-стиле (PNG)").clicked() {
+                                trigger_3d_flat_export = true;
+                            }
+                            if profile == Game3dProfile::Vic2 {
+                                if ui.toggle_value(&mut self.render_3d.vic2.settings_open, "⚙️ Настройки Vic2").clicked() {}
+                            }
                         });
                         ui.horizontal(|ui| {
                             ui.spacing_mut().slider_width = 78.0;
@@ -1419,6 +1523,11 @@ impl MapPainterApp {
                         );
                     });
             });
+        if trigger_3d_export {
+            self.start_3d_export_dialog(ctx);
+        } else if trigger_3d_flat_export {
+            self.start_3d_export_dialog_ex(ctx, true);
+        }
     }
 
     fn zoom_step(&mut self, dir: i32) {
@@ -1436,6 +1545,7 @@ impl MapPainterApp {
     }
 
     fn draw_modals(&mut self, ctx: &egui::Context) {
+        self.draw_vic2_settings_window(ctx);
         self.draw_game_style_modal(ctx);
         self.draw_war_council_modal(ctx);
         self.draw_nuke_modal(ctx);
@@ -1446,6 +1556,96 @@ impl MapPainterApp {
         self.draw_flag_modal(ctx);
         self.draw_color_modal(ctx);
         self.draw_rename_modal(ctx);
+    }
+
+    fn draw_vic2_settings_window(&mut self, ctx: &egui::Context) {
+        if !self.render_3d.vic2.settings_open {
+            return;
+        }
+        let mut open = self.render_3d.vic2.settings_open;
+        let mut need_cache_refresh = false;
+        egui::Window::new("⚙️ Настройки Victoria 2 (Project-Alice 3D)")
+            .open(&mut open)
+            .resizable(false)
+            .default_width(340.0)
+            .show(ctx, |ui| {
+                ui.label(egui::RichText::new("Ландшафт и карта").strong().color(Color32::from_rgb(0, 200, 255)));
+                ui.checkbox(&mut self.render_3d.vic2.use_terrain_sheet, "Тайловый атлас местности (texturesheet.tga + terrain.bmp)");
+                if self.render_3d.vic2.use_terrain_sheet {
+                    ui.add(egui::Slider::new(&mut self.render_3d.vic2.sheet_strength, 0.0..=1.0).text("Детальность атласа"));
+                }
+                ui.checkbox(&mut self.render_3d.vic2.use_colormap, "Игровая цветовая карта (colormap.dds)");
+                if self.render_3d.vic2.use_colormap {
+                    ui.add(egui::Slider::new(&mut self.render_3d.vic2.colormap_strength, 0.0..=1.0).text("Сила colormap"));
+                }
+                if ui.checkbox(&mut self.render_3d.vic2.use_paper, "Бумажная текстура (map_overlay_tile.dds)").changed() {
+                    self.style_engine.vic2_paper = self.render_3d.vic2.use_paper;
+                    self.render_opts.show_paper_texture = self.render_3d.vic2.use_paper;
+                }
+                if self.render_3d.vic2.use_paper {
+                    ui.add(egui::Slider::new(&mut self.render_3d.vic2.paper_strength, 0.0..=1.0).text("Интенсивность бумаги"));
+                }
+                ui.checkbox(&mut self.render_3d.vic2.use_relief_lighting, "3D-освещение и объём рельефа");
+                if self.render_3d.vic2.use_relief_lighting {
+                    ui.add(egui::Slider::new(&mut self.render_3d.vic2.sun_contrast, 0.3..=1.6).text("Контраст солнца"));
+                    ui.add(egui::Slider::new(&mut self.render_3d.relief_scale, 0.02..=0.35).text("Высота гор"));
+                }
+                ui.separator();
+
+                ui.label(egui::RichText::new("Политика и границы (сглаженные 3D-линии)").strong().color(Color32::from_rgb(0, 200, 255)));
+                ui.checkbox(&mut self.render_3d.vic2.use_political_tint, "Политическая окраска стран");
+                if self.render_3d.vic2.use_political_tint {
+                    ui.add(egui::Slider::new(&mut self.render_3d.vic2.political_opacity, 0.0..=1.0).text("Насыщенность стран"));
+                }
+                if ui.checkbox(&mut self.render_opts.show_borders, "Границы стран (внешние)").changed() {
+                    need_cache_refresh = true;
+                }
+                if ui.checkbox(&mut self.render_opts.show_internal_borders, "Внутренние границы (вассалы/фронт)").changed() {
+                    need_cache_refresh = true;
+                }
+                if ui.checkbox(&mut self.render_opts.show_region_borders, "Границы регионов (пунктирные)").changed() {
+                    need_cache_refresh = true;
+                }
+                if ui.checkbox(&mut self.render_opts.show_province_borders, "Границы провинций").changed() {
+                    need_cache_refresh = true;
+                }
+                if ui.checkbox(&mut self.render_3d.vic2.show_coast_borders, "Береговые границы (контур суши)").changed() {
+                    need_cache_refresh = true;
+                }
+                if ui.checkbox(&mut self.render_3d.vic2.show_sea_borders, "Морские границы (пунктир провинций)").changed() {
+                    need_cache_refresh = true;
+                }
+                ui.add(egui::Slider::new(&mut self.render_3d.vic2.border_thickness, 0.3..=2.5).text("Толщина границ"));
+                ui.separator();
+
+                ui.label(egui::RichText::new("Вода, прибой и реки").strong().color(Color32::from_rgb(0, 200, 255)));
+                ui.checkbox(&mut self.style_engine.show_water, "Показывать воду");
+                ui.checkbox(&mut self.render_3d.vic2.use_water_texture, "Текстура океана (colormap_water + water.dds)");
+                ui.checkbox(&mut self.render_3d.animated_water, "Анимация волн (sea_normal.dds)");
+                if self.render_3d.animated_water {
+                    ui.add(egui::Slider::new(&mut self.render_3d.vic2.wave_speed, 0.2..=2.5).text("Скорость волн"));
+                    ui.add(egui::Slider::new(&mut self.render_3d.vic2.wave_strength, 0.2..=2.0).text("Высота волн"));
+                }
+                ui.checkbox(&mut self.render_3d.vic2.use_shore_surf, "Прибой у берегов (shore.tga)");
+                ui.checkbox(&mut self.render_3d.show_rivers, "Реки (rivers.bmp)");
+                if self.render_3d.show_rivers {
+                    ui.checkbox(&mut self.render_3d.vic2.use_animated_rivers, "Анимация течения рек");
+                }
+                ui.add(egui::Slider::new(&mut self.render_3d.fog_strength, 0.0..=0.9).text("Горизонтный туман"));
+                ui.separator();
+                if ui.button("🔄 Сбросить настройки Victoria 2").clicked() {
+                    let was_open = self.render_3d.vic2.settings_open;
+                    self.render_3d.vic2 = crate::renderer_3d::Vic2Settings::default();
+                    self.render_3d.vic2.settings_open = was_open;
+                }
+            });
+        self.render_3d.vic2.settings_open = open;
+        if need_cache_refresh {
+            if self.has_active_borders() {
+                self.update_borders(false);
+            }
+            self.invalidate_render_cache();
+        }
     }
 
     fn draw_game_style_modal(&mut self, ctx: &egui::Context) {
@@ -1516,7 +1716,11 @@ impl MapPainterApp {
             if ui.checkbox(&mut self.style_engine.hoi4_border_glow, "HOI4 цветная внутренняя кайма границ").changed() { apply_fast = true; }
             if ui.checkbox(&mut self.style_engine.hoi4_glow_sync_border, "Синхронизировать кайму HOI4 с цветом границ").changed() { apply_fast = true; }
             if ui.checkbox(&mut self.style_engine.border_fx_no_coast, "Не трогать побережья (кайма и тени)").changed() { apply_fast = true; }
-            if ui.checkbox(&mut self.style_engine.vic2_paper, "Текстура бумаги (Vic2 / мод)").changed() { apply_fast = true; }
+            if ui.checkbox(&mut self.style_engine.vic2_paper, "Текстура бумаги (Vic2 / мод)").changed() {
+                self.render_3d.vic2.use_paper = self.style_engine.vic2_paper;
+                self.render_opts.show_paper_texture = self.style_engine.vic2_paper;
+                apply_fast = true;
+            }
             if ui.checkbox(&mut self.style_engine.show_water, "Текстура воды игры").changed() { apply_fast = true; }
             if ui.checkbox(&mut self.style_engine.water_tint, "Тонировать воду в выбранный цвет моря").changed() { apply_fast = true; }
             if ui.checkbox(&mut self.style_engine.flip_y, "Перевернуть текстуры по вертикали (flip_y)").changed() { apply_rebake = true; }
@@ -1909,7 +2113,10 @@ impl MapPainterApp {
         if !self.export_modal.open { return; }
         let mut open = self.export_modal.open;
         let mut do_exp = false;
+        let mut do_exp_3d = false;
+        let mut do_exp_3d_flat = false;
         egui::Window::new("🖼️ Экспорт карты").open(&mut open).resizable(false).show(ctx, |ui| {
+            ui.label(egui::RichText::new("2D Экспорт (плоская карта)").strong());
             ui.checkbox(&mut self.export_modal.options.only_overlays, "Только оверлеи (прозрачный фон RGBA)");
             if !self.export_modal.options.only_overlays {
                 ui.checkbox(&mut self.export_modal.options.flags, "🚩 Флаги государств");
@@ -1927,11 +2134,33 @@ impl MapPainterApp {
             ui.checkbox(&mut self.export_modal.options.war_arrows, "⚔️ Стрелы войны");
             ui.add(egui::Slider::new(&mut self.export_modal.options.icon_size, 8..=40).text("Размер значков"));
             ui.separator();
-            if ui.button("💾 Экспортировать в PNG / JPEG / WEBP...").clicked() {
+            if ui.button("💾 Экспортировать 2D в PNG / JPEG / WEBP...").clicked() {
                 do_exp = true;
+            }
+            ui.separator();
+            ui.label(egui::RichText::new("3D Экспорт (скриншот текущей 3D-карты)").strong().color(Color32::from_rgb(0, 200, 255)));
+            ui.horizontal(|ui| {
+                ui.label("Разрешение:");
+                for (id, lbl) in [(0u8, "Окно"), (1, "1920×1080"), (2, "2560×1440"), (3, "4K 3840×2160")] {
+                    ui.selectable_value(&mut self.export_modal.export_3d_res, id, lbl);
+                }
+            });
+            if ui.button("📸 Экспортировать 3D-скриншот в PNG / JPEG / WEBP...").clicked() {
+                do_exp_3d = true;
+            }
+            if ui.button("🗺️ Экспортировать всю карту в 3D-стиле (PNG / JPEG / WEBP)...").on_hover_text("Полная плоская карта от края до края (ортографически) со всем 3D-рельефом, водой, реками и границами").clicked() {
+                do_exp_3d_flat = true;
             }
         });
         self.export_modal.open = open;
+        if do_exp_3d {
+            self.export_modal.open = false;
+            self.start_3d_export_dialog(ctx);
+        }
+        if do_exp_3d_flat {
+            self.export_modal.open = false;
+            self.start_3d_export_dialog_ex(ctx, true);
+        }
         if do_exp {
             if let Some(path) = rfd::FileDialog::new()
                 .add_filter("PNG", &["png"])
@@ -2057,7 +2286,6 @@ impl MapPainterApp {
             let saves_root = self.app_dir.join("saves");
             self.save_modal.saves_cache = crate::project_io::list_saves(&saves_root);
             self.save_modal.selected_name = None;
-            self.save_modal.preview_tex = None;
             self.save_modal.preview_for = None;
         }
     }
