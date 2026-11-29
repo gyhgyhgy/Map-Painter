@@ -1,11 +1,13 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod assets_3d;
 mod color;
 mod map_data;
 mod map_styles;
 mod project_io;
 mod render;
+mod renderer_3d;
 mod ui;
 mod war_nuke;
 
@@ -78,6 +80,16 @@ fn main() -> eframe::Result<()> {
     }));
 
     let options = eframe::NativeOptions {
+        renderer: eframe::Renderer::Wgpu,
+        wgpu_options: eframe::egui_wgpu::WgpuConfiguration {
+            supported_backends: eframe::wgpu::Backends::DX12
+                | eframe::wgpu::Backends::VULKAN
+                | eframe::wgpu::Backends::GL,
+            power_preference: eframe::wgpu::PowerPreference::HighPerformance,
+            present_mode: eframe::wgpu::PresentMode::AutoNoVsync,
+            desired_maximum_frame_latency: Some(1),
+            ..Default::default()
+        },
         viewport: egui::ViewportBuilder::default()
             .with_title("Map Painter — Rust Edition")
             .with_inner_size([1440.0, 900.0])
@@ -91,7 +103,10 @@ fn main() -> eframe::Result<()> {
         Box::new(move |cc| {
             cc.egui_ctx.set_visuals(egui::Visuals::dark());
             setup_fonts(&cc.egui_ctx);
-            Ok(Box::new(MapPainterApp::new(app_dir)))
+            let target_format = cc.wgpu_render_state.as_ref().map(|rs| rs.target_format);
+            let mut app = MapPainterApp::new(app_dir);
+            app.render_3d.target_format = target_format;
+            Ok(Box::new(app))
         }),
     )
 }

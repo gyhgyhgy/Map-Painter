@@ -5,6 +5,7 @@ use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+use crate::assets_3d::{load_clean_3d_assets, load_hoi4_3d_assets, load_vic2_3d_assets};
 use crate::color::{get_color_name, get_next_available_color, get_vassal_shade, hex_to_rgb, rgb_to_hex};
 use crate::map_data::{Country, MapData, MapLayer, NukeCrater};
 use crate::map_styles::{generate_builtin_vic2_textures, load_dynamic_image_any, MapStyleEngine};
@@ -14,10 +15,11 @@ use crate::project_io::{
 };
 use crate::render::{
     get_comp_flag_transform, get_country_component_for_pid, get_related_flag_countries, get_root_flag_holder,
-    refresh_all_occupation_stripes, render_all_country_flags, render_bbox_slice, render_country_flag,
+    refresh_all_occupation_stripes, render_all_country_flags, render_bbox_slice_ex, render_country_flag,
     set_comp_flag_transform, update_borders_mask, BorderCaches, BuiltinTextures, ExportOptions,
     FlagRenderCache, RenderOptions,
 };
+use crate::renderer_3d::Render3dState;
 use crate::war_nuke::{
     collect_nuke_wasteland_pids, ActiveNukeAnim, CountryTemplatesState,
     NukeAnimPhase, NuclearStrikeState, Vic3TribesState, WarCouncilState,
@@ -319,6 +321,8 @@ pub struct MapPainterApp {
     pub full_cache_dirty: bool,
     pub dirty_bbox: Option<[usize; 4]>,
     pub map_texture: Option<TextureHandle>,
+    pub map_texture_lod: Option<TextureHandle>,
+    pub map_lod_dirty: bool,
     pub last_tex_filter: Option<TextureFilter>,
     pub last_fast_render_time: Instant,
 
@@ -334,6 +338,7 @@ pub struct MapPainterApp {
     pub flag_modal: FlagSelectModal,
     pub export_modal: ExportModal,
     pub game_style_modal: GameStyleModal,
+    pub render_3d: Render3dState,
 }
 
 impl MapPainterApp {
@@ -450,6 +455,8 @@ impl MapPainterApp {
             full_cache_dirty: true,
             dirty_bbox: None,
             map_texture: None,
+            map_texture_lod: None,
+            map_lod_dirty: true,
             last_tex_filter: None,
             last_fast_render_time: Instant::now(),
             war_council: WarCouncilState::default(),
@@ -462,6 +469,7 @@ impl MapPainterApp {
             flag_modal: FlagSelectModal::default(),
             export_modal: ExportModal::default(),
             game_style_modal: GameStyleModal::default(),
+            render_3d: Render3dState::default(),
         };
 
         let p_def = app.app_dir.join("provinces.png");
@@ -2628,6 +2636,9 @@ impl MapPainterApp {
                 self.status_text = format!("☢️ Ядерный удар нанесён! Кратеров: {}", self.nuke.craters.len());
             }
         }
+        if self.render_3d.enabled && self.render_3d.animated_water {
+            ctx.request_repaint_after(std::time::Duration::from_millis(25));
+        }
     }
 
     pub fn apply_nuke_wasteland_batch(&mut self, targets: &[(i32, i32)], r_blast: i32) {
@@ -2801,12 +2812,72 @@ impl MapPainterApp {
         }
     }
 
+    pub fn ensure_3d_assets(&mut self) {
+        let w = self.map_data.width;
+        let h = self.map_data.height;
+        if !self.render_3d.enabled || w == 0 || h == 0 {
+            return;
+        }
+        let mode = self.style_engine.style_mode.clone();
+        let game_dir = self.style_engine.get_game_path(&mode).map(String::from);
+        let mod_dir = if self.style_engine.use_mod_overlay {
+            self.style_engine.get_mod_path(&mode).map(String::from)
+        } else {
+            None
+        };
+        let desired_key = (
+            mode.clone(),
+            game_dir,
+            mod_dir,
+            w,
+            h,
+            self.style_engine.flip_y,
+            self.sea_mask.is_some(),
+        );
+        if self.render_3d.loaded_assets_key.as_ref() == Some(&desired_key) {
+            return;
+        }
+        let assets = match mode.as_str() {
+            "hoi4" => load_hoi4_3d_assets(&self.style_engine, self.sea_mask.as_deref(), w, h),
+            "vic2" => load_vic2_3d_assets(&self.style_engine, self.sea_mask.as_deref(), w, h),
+            _ => {
+                if self.render_opts.show_water_texture {
+                    self.builtin_tex.adapt_to_size(w, h);
+                }
+                let bw = if self.render_opts.show_water_texture {
+                    self.builtin_tex.water_full.as_deref()
+                } else {
+                    None
+                };
+                load_clean_3d_assets(self.sea_mask.as_deref(), bw, w, h)
+            }
+        };
+        let arc = std::sync::Arc::new(assets);
+        self.status_text = arc.status_summary.clone();
+        self.render_3d.pending.lock().assets = Some(std::sync::Arc::clone(&arc));
+        self.render_3d.current_assets = Some(arc);
+        self.render_3d.loaded_assets_key = Some(desired_key);
+        self.render_3d.gpu_map_uploaded = false;
+    }
+
+    pub fn set_3d_mode(&mut self, enable: bool, profile_mode: Option<&str>) {
+        if let Some(m) = profile_mode {
+            self.style_engine.style_mode = m.to_string();
+            self.style_engine.invalidate_bake();
+        }
+        self.render_3d.enabled = enable;
+        self.render_3d.loaded_assets_key = None;
+        self.render_3d.gpu_map_uploaded = false;
+        self.invalidate_render_cache();
+    }
+
     pub fn sync_gpu_texture(&mut self, ctx: &egui::Context) {
         let w = self.map_data.width;
         let h = self.map_data.height;
         if w == 0 || h == 0 {
             return;
         }
+        let apply_2d_style = !self.render_3d.enabled;
         let tex_filter = match self.filter_mode {
             FilterMode::Nearest => TextureFilter::Nearest,
             FilterMode::Smooth => TextureFilter::Linear,
@@ -2826,9 +2897,11 @@ impl MapPainterApp {
         };
         let filter_changed = self.last_tex_filter != Some(tex_filter);
 
-        if self.full_cache_dirty || self.full_rendered_rgba.len() != w * h || self.map_texture.is_none() {
+        let want_ext_borders = self.render_opts.show_borders || self.render_opts.map_mode == "outline";
+
+        if self.full_cache_dirty || self.full_rendered_rgba.len() != w * h || (!self.render_3d.enabled && self.map_texture.is_none()) {
             let fast = self.is_painting_drag && self.last_fast_render_time.elapsed().as_millis() < 40;
-            let rgb = render_bbox_slice(
+            let rgb = render_bbox_slice_ex(
                 &self.map_data,
                 self.sea_mask.as_deref(),
                 &self.render_opts,
@@ -2837,6 +2910,7 @@ impl MapPainterApp {
                 &mut self.border_caches,
                 None,
                 fast,
+                apply_2d_style,
             );
             if self.full_rendered_rgba.len() != w * h {
                 self.full_rendered_rgba.resize(w * h, Color32::BLACK);
@@ -2847,14 +2921,30 @@ impl MapPainterApp {
                 .for_each(|(dst, src)| {
                     *dst = Color32::from_rgb(src[0], src[1], src[2]);
                 });
-            let img = ColorImage {
-                size: [w, h],
-                pixels: self.full_rendered_rgba.clone(),
-            };
-            if let Some(ref mut tex) = self.map_texture {
-                tex.set(img, tex_opts);
+            if !self.render_3d.enabled {
+                let img = ColorImage {
+                    size: [w, h],
+                    pixels: self.full_rendered_rgba.clone(),
+                };
+                if let Some(ref mut tex) = self.map_texture {
+                    tex.set(img, tex_opts);
+                } else {
+                    self.map_texture = Some(ctx.load_texture("map_canvas", img, tex_opts));
+                }
+                self.map_lod_dirty = true;
             } else {
-                self.map_texture = Some(ctx.load_texture("map_canvas", img, tex_opts));
+                let ext_borders = if want_ext_borders {
+                    Some(self.border_caches.ext_border_indices.as_slice())
+                } else {
+                    None
+                };
+                self.render_3d.queue_full_map(
+                    w,
+                    h,
+                    &self.full_rendered_rgba,
+                    self.sea_mask.as_deref(),
+                    ext_borders,
+                );
             }
             self.last_tex_filter = Some(tex_filter);
             self.full_cache_dirty = false;
@@ -2864,7 +2954,7 @@ impl MapPainterApp {
             let bw = bx1.saturating_sub(bx0);
             let bh = by1.saturating_sub(by0);
             if bw > 0 && bh > 0 {
-                let rgb = render_bbox_slice(
+                let rgb = render_bbox_slice_ex(
                     &self.map_data,
                     self.sea_mask.as_deref(),
                     &self.render_opts,
@@ -2873,6 +2963,7 @@ impl MapPainterApp {
                     &mut self.border_caches,
                     Some([bx0, by0, bx1, by1]),
                     self.is_painting_drag,
+                    apply_2d_style,
                 );
                 let mut patch_pixels = Vec::with_capacity(bw * bh);
                 for sy in 0..bh {
@@ -2884,16 +2975,48 @@ impl MapPainterApp {
                         patch_pixels.push(col);
                     }
                 }
-                if let Some(ref mut tex) = self.map_texture {
-                    let patch = ColorImage {
-                        size: [bw, bh],
-                        pixels: patch_pixels,
+                if !self.render_3d.enabled {
+                    if let Some(ref mut tex) = self.map_texture {
+                        let patch = ColorImage {
+                            size: [bw, bh],
+                            pixels: patch_pixels,
+                        };
+                        tex.set_partial([bx0, by0], patch, tex_opts);
+                    }
+                    self.map_lod_dirty = true;
+                } else {
+                    let ext_borders = if want_ext_borders {
+                        Some(self.border_caches.ext_border_indices.as_slice())
+                    } else {
+                        None
                     };
-                    tex.set_partial([bx0, by0], patch, tex_opts);
+                    self.render_3d.queue_patch_map(
+                        bx0,
+                        by0,
+                        bw,
+                        bh,
+                        w,
+                        &self.full_rendered_rgba,
+                        self.sea_mask.as_deref(),
+                        ext_borders,
+                    );
                 }
                 self.last_tex_filter = Some(tex_filter);
             }
-        } else if filter_changed {
+        } else if self.render_3d.enabled && !self.render_3d.gpu_map_uploaded && self.full_rendered_rgba.len() == w * h {
+            let ext_borders = if want_ext_borders {
+                Some(self.border_caches.ext_border_indices.as_slice())
+            } else {
+                None
+            };
+            self.render_3d.queue_full_map(
+                w,
+                h,
+                &self.full_rendered_rgba,
+                self.sea_mask.as_deref(),
+                ext_borders,
+            );
+        } else if filter_changed && !self.render_3d.enabled {
             if let Some(ref mut tex) = self.map_texture {
                 let img = ColorImage {
                     size: [w, h],
@@ -2902,6 +3025,48 @@ impl MapPainterApp {
                 tex.set(img, tex_opts);
                 self.last_tex_filter = Some(tex_filter);
             }
+        }
+
+        // Fast 2D zoomed-out half-res texture so panning/zooming 5632x2048 under wgpu runs at 120 FPS
+        if !self.render_3d.enabled
+            && !self.is_painting_drag
+            && self.zoom < 0.65
+            && (self.map_lod_dirty || self.map_texture_lod.is_none())
+            && self.full_rendered_rgba.len() == w * h
+        {
+            let lw = (w / 2).max(1);
+            let lh = (h / 2).max(1);
+            let src = &self.full_rendered_rgba;
+            let mut lod_px = vec![Color32::BLACK; lw * lh];
+            lod_px.par_chunks_mut(lw).enumerate().for_each(|(y, row)| {
+                let sy0 = (y * 2).min(h - 1);
+                let sy1 = (sy0 + 1).min(h - 1);
+                for x in 0..lw {
+                    let sx0 = (x * 2).min(w - 1);
+                    let sx1 = (sx0 + 1).min(w - 1);
+                    let c0 = src[sy0 * w + sx0];
+                    let c1 = src[sy0 * w + sx1];
+                    let c2 = src[sy1 * w + sx0];
+                    let c3 = src[sy1 * w + sx1];
+                    let r = ((c0.r() as u16 + c1.r() as u16 + c2.r() as u16 + c3.r() as u16) >> 2) as u8;
+                    let g = ((c0.g() as u16 + c1.g() as u16 + c2.g() as u16 + c3.g() as u16) >> 2) as u8;
+                    let b = ((c0.b() as u16 + c1.b() as u16 + c2.b() as u16 + c3.b() as u16) >> 2) as u8;
+                    row[x] = Color32::from_rgb(r, g, b);
+                }
+            });
+            let lod_img = ColorImage { size: [lw, lh], pixels: lod_px };
+            let lod_opts = TextureOptions {
+                magnification: TextureFilter::Linear,
+                minification: TextureFilter::Linear,
+                wrap_mode: egui::TextureWrapMode::ClampToEdge,
+                mipmap_mode: None,
+            };
+            if let Some(ref mut tex) = self.map_texture_lod {
+                tex.set(lod_img, lod_opts);
+            } else {
+                self.map_texture_lod = Some(ctx.load_texture("map_canvas_lod", lod_img, lod_opts));
+            }
+            self.map_lod_dirty = false;
         }
     }
 

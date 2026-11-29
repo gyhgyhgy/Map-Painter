@@ -5,11 +5,13 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use crate::app::{ColorTarget, LayerTab, MapPainterApp, RightTab, ToolId};
+use crate::assets_3d::Game3dProfile;
 use crate::color::{get_color_name, hex_to_rgb, hsv_to_rgb, rgb_to_hex, MAP_PALETTE, SWATCH_ROWS, ZOOM_STEPS};
 use crate::map_styles::{load_dynamic_image_any, scan_steam_for_games};
 use crate::render::{
     render_all_country_flags, render_export_image,
 };
+use crate::renderer_3d::{build_uniforms, Map3dCallback};
 use crate::war_nuke::{build_war_animation_frames, NukeAnimPhase};
 
 impl eframe::App for MapPainterApp {
@@ -292,6 +294,7 @@ impl MapPainterApp {
                 if self.render_opts.show_water_texture && self.sea_color_rgb.is_none() {
                     self.auto_detect_sea();
                 }
+                self.render_3d.loaded_assets_key = None;
                 self.invalidate_render_cache();
             }
             if ui.toggle_value(&mut self.render_opts.show_shadows, "🌑 Тени").changed() {
@@ -300,6 +303,7 @@ impl MapPainterApp {
             }
             if ui.button("📥 Текстуры...").clicked() {
                 self.prompt_custom_textures();
+                self.render_3d.loaded_assets_key = None;
             }
             ui.separator();
 
@@ -316,6 +320,20 @@ impl MapPainterApp {
             if ui.button(style_lbl).clicked() {
                 self.game_style_modal.steam_root_input = self.style_engine.last_steam_root.clone();
                 self.game_style_modal.open = true;
+            }
+            let is_3d = self.render_3d.enabled;
+            let btn_3d = egui::Button::new(if is_3d { "🧊 3D: ВКЛ" } else { "🧊 3D: ВЫКЛ" })
+                .fill(if is_3d { Color32::from_rgb(0, 122, 204) } else { Color32::from_rgb(48, 48, 56) });
+            if ui.add(btn_3d).on_hover_text("Настоящий аппаратный 3D-режим (wgpu)").clicked() {
+                self.set_3d_mode(!is_3d, None);
+            }
+            let v2_active = is_3d && self.style_engine.style_mode == "vic2";
+            if ui.selectable_label(v2_active, "🏛️ Vic2 3D").on_hover_text("Запустить 3D-режим Victoria 2").clicked() {
+                self.set_3d_mode(true, Some("vic2"));
+            }
+            let h4_active = is_3d && self.style_engine.style_mode == "hoi4";
+            if ui.selectable_label(h4_active, "🎖️ HOI4 3D").on_hover_text("Запустить 3D-режим Hearts of Iron IV").clicked() {
+                self.set_3d_mode(true, Some("hoi4"));
             }
             if ui.button("🗺️ Шаблоны").clicked() {
                 self.templates.open = true;
@@ -339,7 +357,11 @@ impl MapPainterApp {
             ui.label(egui::RichText::new(&self.status_text).size(11.5).color(Color32::from_rgb(132, 220, 198)));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui.button("Fit").clicked() {
-                    self.viewport_initialized = false;
+                    if self.render_3d.enabled {
+                        self.render_3d.camera.reset_view(54.0, 0.0, 1.55);
+                    } else {
+                        self.viewport_initialized = false;
+                    }
                 }
                 if ui.button("1:1").clicked() {
                     self.zoom = 1.0;
@@ -847,6 +869,11 @@ impl MapPainterApp {
             self.viewport_initialized = true;
         }
 
+        if self.render_3d.enabled {
+            self.draw_canvas_3d(ui, ctx, avail, resp, painter);
+            return;
+        }
+
         // Scroll wheel zoom anchored under cursor
         let scroll_y = ctx.input(|i| i.raw_scroll_delta.y);
         if resp.hovered() && scroll_y.abs() > 0.01 {
@@ -877,7 +904,12 @@ impl MapPainterApp {
         let map_origin = Pos2::new(avail.min.x + self.pan_x, avail.min.y + self.pan_y);
         let map_rect = Rect::from_min_size(map_origin, Vec2::new(mw * self.zoom, mh * self.zoom));
 
-        if let Some(ref tex) = self.map_texture {
+        let active_tex = if self.zoom < 0.65 && !self.is_painting_drag {
+            self.map_texture_lod.as_ref().or(self.map_texture.as_ref())
+        } else {
+            self.map_texture.as_ref()
+        };
+        if let Some(tex) = active_tex {
             painter.image(
                 tex.id(),
                 map_rect,
@@ -1091,6 +1123,304 @@ impl MapPainterApp {
         }
     }
 
+    fn draw_canvas_3d(
+        &mut self,
+        _ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        avail: Rect,
+        resp: egui::Response,
+        painter: egui::Painter,
+    ) {
+        let mw_u = self.map_data.width;
+        let mh_u = self.map_data.height;
+        let mw = mw_u as f32;
+        let mh = mh_u as f32;
+        let half_w = (mw / mh.max(1.0)).max(0.5);
+
+        self.ensure_3d_assets();
+        self.render_3d.camera.aspect = (avail.width() / avail.height().max(1.0)).max(0.1);
+        self.render_3d.last_viewport_rect = avail;
+
+        // 1. Scroll wheel zoom (towards cursor target slightly)
+        let scroll_y = ctx.input(|i| i.raw_scroll_delta.y);
+        if resp.hovered() && scroll_y.abs() > 0.01 {
+            let factor = if scroll_y > 0.0 { 0.88 } else { 1.13 };
+            self.render_3d.camera.distance = (self.render_3d.camera.distance * factor).clamp(0.06, 4.2);
+        }
+
+        // 2. Camera controls: MMB drag = Pan, RMB drag = Orbit/Tilt
+        if resp.dragged_by(egui::PointerButton::Middle) {
+            let d = resp.drag_delta();
+            self.render_3d.camera.pan_screen_delta(
+                d.x / avail.width().max(1.0),
+                d.y / avail.height().max(1.0),
+                half_w,
+            );
+        }
+        if resp.dragged_by(egui::PointerButton::Secondary) {
+            let d = resp.drag_delta();
+            self.render_3d.is_orbiting = true;
+            self.render_3d.camera.yaw_deg = (self.render_3d.camera.yaw_deg - d.x * 0.25).rem_euclid(360.0);
+            self.render_3d.camera.pitch_deg = (self.render_3d.camera.pitch_deg + d.y * 0.24).clamp(14.0, 89.0);
+        } else if self.render_3d.is_orbiting && !ctx.input(|i| i.pointer.secondary_down()) {
+            self.render_3d.is_orbiting = false;
+        }
+
+        // Keyboard WASD / QE / RF navigation
+        if !ctx.wants_keyboard_input() && avail.width() > 1.0 {
+            let dt = ctx.input(|i| i.stable_dt).clamp(0.001, 0.05);
+            let pan_sp = dt * 1.4;
+            let mut dx = 0.0f32;
+            let mut dy = 0.0f32;
+            ctx.input(|i| {
+                if i.key_down(Key::A) || i.key_down(Key::ArrowLeft) { dx += pan_sp; }
+                if i.key_down(Key::D) || i.key_down(Key::ArrowRight) { dx -= pan_sp; }
+                if i.key_down(Key::W) || i.key_down(Key::ArrowUp) { dy += pan_sp; }
+                if i.key_down(Key::S) || i.key_down(Key::ArrowDown) { dy -= pan_sp; }
+                if i.key_down(Key::Q) { self.render_3d.camera.yaw_deg = (self.render_3d.camera.yaw_deg - 65.0 * dt).rem_euclid(360.0); }
+                if i.key_down(Key::E) { self.render_3d.camera.yaw_deg = (self.render_3d.camera.yaw_deg + 65.0 * dt).rem_euclid(360.0); }
+                if i.key_down(Key::R) { self.render_3d.camera.pitch_deg = (self.render_3d.camera.pitch_deg + 45.0 * dt).clamp(14.0, 89.0); }
+                if i.key_down(Key::F) { self.render_3d.camera.pitch_deg = (self.render_3d.camera.pitch_deg - 45.0 * dt).clamp(14.0, 89.0); }
+            });
+            if dx != 0.0 || dy != 0.0 {
+                self.render_3d.camera.pan_screen_delta(dx * 0.35, dy * 0.35, half_w);
+            }
+        }
+
+        // 3. Submit true wgpu 3D render callback
+        let profile = Game3dProfile::from_mode_str(&self.style_engine.style_mode);
+        let water_level = self
+            .render_3d
+            .current_assets
+            .as_ref()
+            .map(|a| a.water_level)
+            .unwrap_or(0.25);
+        let water_tint_rgb = if self.style_engine.water_tint {
+            self.sea_color_rgb
+        } else {
+            None
+        };
+        let show_water = if profile == Game3dProfile::None {
+            self.render_opts.show_water_texture || self.style_engine.show_water
+        } else {
+            self.style_engine.show_water
+        };
+        let show_ext_borders = self.render_opts.show_borders || self.render_opts.map_mode == "outline";
+        let uniforms = build_uniforms(
+            &self.render_3d.camera,
+            half_w,
+            self.render_3d.relief_scale,
+            water_level,
+            self.style_engine.terrain_opacity,
+            profile,
+            show_water,
+            water_tint_rgb,
+            self.style_engine.vic2_paper,
+            self.render_3d.animated_water,
+            self.style_engine.hoi4_border_glow,
+            self.render_3d.fog_strength,
+            self.render_3d.show_rivers,
+            self.sea_mask.is_some(),
+            self.render_opts.border_color_rgb,
+            show_ext_borders,
+            self.render_3d.start_time.elapsed().as_secs_f32(),
+        );
+        let target_format = self
+            .render_3d
+            .target_format
+            .unwrap_or(wgpu::TextureFormat::Bgra8Unorm);
+
+        painter.add(egui_wgpu::Callback::new_paint_callback(
+            avail,
+            Map3dCallback {
+                uniforms,
+                viewport_pts: [avail.width(), avail.height()],
+                target_format,
+                pending: std::sync::Arc::clone(&self.render_3d.pending),
+            },
+        ));
+
+        // 4. 3D Raycast Hover & Brush Painting (LMB directly paints on the 3D terrain!)
+        let shift = ctx.input(|i| i.modifiers.shift);
+        let relief_scale = self.render_3d.relief_scale;
+        let cam_snap = self.render_3d.camera.clone();
+        let assets_snap = self.render_3d.current_assets.clone();
+        let raycast_pos = |sp: Pos2| -> Option<(i32, i32)> {
+            cam_snap.screen_to_map_raycast(
+                sp,
+                avail,
+                half_w,
+                relief_scale,
+                assets_snap.as_deref(),
+                mw_u,
+                mh_u,
+            )
+        };
+
+        if let Some(hp) = resp.hover_pos() {
+            if let Some((mx, my)) = raycast_pos(hp) {
+                self.update_hover(mx, my);
+            }
+        }
+
+        let pointer_pos = ctx.input(|i| i.pointer.interact_pos()).or_else(|| resp.hover_pos());
+        let primary_pressed = ctx.input(|i| i.pointer.primary_pressed());
+        let primary_down = ctx.input(|i| i.pointer.primary_down());
+        let primary_released = ctx.input(|i| i.pointer.primary_released());
+
+        if self.active_tool == ToolId::MoveFlag && resp.double_clicked_by(egui::PointerButton::Primary) {
+            if let Some(p) = pointer_pos {
+                if let Some((mx, my)) = raycast_pos(p) {
+                    self.on_map_double_click(mx, my);
+                }
+            }
+        } else if primary_pressed && resp.hovered() {
+            if let Some(p) = pointer_pos {
+                if let Some((mx, my)) = raycast_pos(p) {
+                    self.on_map_left_press(mx, my, shift);
+                }
+            }
+        } else if self.is_painting_drag && primary_down {
+            if let Some(p) = pointer_pos {
+                if let Some((mx, my)) = raycast_pos(p) {
+                    self.on_map_left_drag(mx, my, shift);
+                }
+            }
+        }
+        if self.is_painting_drag && (primary_released || !primary_down) {
+            self.on_map_left_release();
+        }
+
+        if resp.clicked_by(egui::PointerButton::Secondary) {
+            if self.war_council.placing_points && !self.war_council.waypoints.is_empty() {
+                self.war_council.waypoints.pop();
+            } else if self.nuke.targeting_active && self.nuke.use_waypoints && !self.nuke.waypoints.is_empty() {
+                self.nuke.waypoints.pop();
+            } else if self.nuke.targeting_active {
+                self.nuke.targeting_active = false;
+            } else if self.templates.place_active {
+                self.templates.place_active = false;
+            } else if self.tribes.assign_mode.is_some() {
+                self.tribes.assign_mode = None;
+            } else if self.active_tool == ToolId::PickSea {
+                self.active_tool = ToolId::BrushProvince;
+            } else if self.active_tool == ToolId::Vassal && self.vassal_step == 2 {
+                self.vassal_step = 1;
+                self.vassal_suzerain_cid = None;
+                self.status_text = "👑 Выбор сюзерена сброшен.".to_string();
+            }
+        }
+
+        // 5. Project 3D Labels, Battle Arrows & Nuke Craters onto 3D surface
+        let project_3d = |mx: f32, my: f32| -> Option<Pos2> {
+            let y_surf = if let Some(ref ass) = self.render_3d.current_assets {
+                let hval = ass.sample_height_uv(mx / mw, my / mh);
+                (hval - ass.water_level) * relief_scale + 0.004
+            } else {
+                0.004
+            };
+            self.render_3d
+                .camera
+                .project_map_to_screen(mx, my, mw_u, mh_u, half_w, avail, y_surf)
+        };
+
+        if self.show_province_labels {
+            for (cid, cdata) in &self.map_data.countries {
+                if cdata.name.is_empty() { continue; }
+                let mut sx = 0i64;
+                let mut sy = 0i64;
+                let mut cnt = 0i64;
+                for (pid, owner) in &self.map_data.ownership {
+                    if owner == cid && !self.sea_pids.contains(pid) {
+                        if let Some(p) = self.map_data.provinces.get(pid) {
+                            sx += p.center.0 as i64;
+                            sy += p.center.1 as i64;
+                            cnt += 1;
+                        }
+                    }
+                }
+                if cnt > 0 {
+                    if let Some(pos) = project_3d((sx / cnt) as f32, (sy / cnt) as f32) {
+                        if avail.contains(pos) {
+                            let fsz = (14.0 / self.render_3d.camera.distance.max(0.35)).clamp(9.0, 20.0);
+                            painter.text(pos + Vec2::new(1.0, 1.0), Align2::CENTER_CENTER, &cdata.name, FontId::proportional(fsz), Color32::BLACK);
+                            painter.text(pos, Align2::CENTER_CENTER, &cdata.name, FontId::proportional(fsz), Color32::WHITE);
+                        }
+                    }
+                }
+            }
+        }
+
+        if self.war_council.waypoints.len() >= 2 {
+            let pts: Vec<Pos2> = self.war_council.waypoints.iter().filter_map(|&(x, y)| project_3d(x as f32, y as f32)).collect();
+            for seg in pts.windows(2) {
+                painter.line_segment([seg[0], seg[1]], Stroke::new(5.0_f32, Color32::from_rgba_unmultiplied(0, 0, 0, 200)));
+                painter.line_segment([seg[0], seg[1]], Stroke::new(2.5_f32, Color32::from_rgb(213, 0, 0)));
+            }
+        }
+        for (i, &(wx, wy)) in self.war_council.waypoints.iter().enumerate() {
+            if let Some(sp) = project_3d(wx as f32, wy as f32) {
+                if avail.contains(sp) {
+                    painter.circle_filled(sp, 5.0, Color32::from_rgb(255, 183, 3));
+                    painter.text(sp + Vec2::new(0.0, -10.0), Align2::CENTER_BOTTOM, format!("#{}", i + 1), FontId::proportional(11.0), Color32::WHITE);
+                }
+            }
+        }
+        for c in &self.nuke.craters {
+            if let Some(sp) = project_3d(c.x as f32, c.y as f32) {
+                if avail.contains(sp) {
+                    painter.circle_filled(sp, 9.0, Color32::from_rgb(255, 214, 0));
+                    painter.text(sp, Align2::CENTER_CENTER, "☢", FontId::proportional(14.0), Color32::BLACK);
+                }
+            }
+        }
+
+        // 6. Compact Floating 3D Control HUD
+        let hud_pos = avail.min + Vec2::new(10.0, 10.0);
+        egui::Area::new(egui::Id::new("hud_3d_overlay"))
+            .fixed_pos(hud_pos)
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                egui::Frame::none()
+                    .fill(Color32::from_rgba_unmultiplied(20, 22, 28, 215))
+                    .stroke(Stroke::new(1.0_f32, Color32::from_rgb(60, 75, 95)))
+                    .rounding(6.0)
+                    .inner_margin(egui::Margin::symmetric(8.0, 6.0))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new(profile.label()).strong().color(Color32::from_rgb(0, 200, 255)));
+                            ui.separator();
+                            if ui.button("🎯 Сброс").clicked() {
+                                self.render_3d.camera.reset_view(54.0, 0.0, 1.55);
+                            }
+                            if ui.button("⬆ Сверху").clicked() {
+                                self.render_3d.camera.pitch_deg = 85.0;
+                                self.render_3d.camera.yaw_deg = 0.0;
+                            }
+                            if ui.button("🎮 Paradox").clicked() {
+                                self.render_3d.camera.pitch_deg = 52.0;
+                                self.render_3d.camera.yaw_deg = 0.0;
+                            }
+                            if ui.button("🏔️ Горизонт").clicked() {
+                                self.render_3d.camera.pitch_deg = 24.0;
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().slider_width = 78.0;
+                            ui.add(egui::Slider::new(&mut self.render_3d.relief_scale, 0.02..=0.35).text("Рельеф"));
+                            ui.checkbox(&mut self.render_3d.animated_water, "🌊 Аним.");
+                            ui.checkbox(&mut self.render_3d.show_rivers, "💧 Реки");
+                            ui.add(egui::Slider::new(&mut self.render_3d.fog_strength, 0.0..=0.9).text("Туман"));
+                        });
+                        ui.label(
+                            egui::RichText::new("ЛКМ: рисовать в 3D • ПКМ: наклон/поворот • СКМ / WASD: сдвиг • Колесо: зум")
+                                .size(10.5)
+                                .color(Color32::from_gray(175)),
+                        );
+                    });
+            });
+    }
+
     fn zoom_step(&mut self, dir: i32) {
         if dir > 0 {
             if let Some(&next) = ZOOM_STEPS.iter().find(|&&z| z > self.zoom + 0.01) {
@@ -1216,6 +1546,7 @@ impl MapPainterApp {
         self.game_style_modal.open = open;
         if apply_rebake {
             self.style_engine.invalidate_bake();
+            self.render_3d.loaded_assets_key = None;
             if self.has_active_borders() { self.update_borders(false); }
             self.invalidate_render_cache();
         } else if apply_fast {

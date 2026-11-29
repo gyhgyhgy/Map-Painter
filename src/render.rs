@@ -1080,6 +1080,30 @@ pub fn render_bbox_slice(
     bbox: Option<[usize; 4]>,
     fast_mode: bool,
 ) -> Vec<u8> {
+    render_bbox_slice_ex(
+        map_data,
+        sea_mask,
+        opts,
+        style_engine,
+        builtin_tex,
+        caches,
+        bbox,
+        fast_mode,
+        true,
+    )
+}
+
+pub fn render_bbox_slice_ex(
+    map_data: &MapData,
+    sea_mask: Option<&[bool]>,
+    opts: &RenderOptions,
+    style_engine: &mut MapStyleEngine,
+    builtin_tex: &mut BuiltinTextures,
+    caches: &mut BorderCaches,
+    bbox: Option<[usize; 4]>,
+    fast_mode: bool,
+    apply_2d_style: bool,
+) -> Vec<u8> {
     let w = map_data.width;
     let h = map_data.height;
     if w == 0 || h == 0 {
@@ -1120,10 +1144,10 @@ pub fn render_bbox_slice(
         }
     };
 
-    let has_game_style = is_political && style_engine.style_mode != "none" && style_engine.ensure_baked(w, h);
+    let has_game_style = apply_2d_style && is_political && style_engine.style_mode != "none" && style_engine.ensure_baked(w, h);
 
     // 2. Builtin Vic2 water (if no game style)
-    if is_political && opts.show_water_texture && !has_game_style {
+    if apply_2d_style && is_political && opts.show_water_texture && !has_game_style {
         builtin_tex.adapt_to_size(w, h);
         if let (Some(sm), Some(water)) = (sea_mask, builtin_tex.water_full.as_ref()) {
             buf.par_chunks_mut(sub_w * 3).enumerate().for_each(|(sy, row)| {
@@ -1176,7 +1200,7 @@ pub fn render_bbox_slice(
                 });
             }
         }
-    } else if is_political && opts.show_paper_texture {
+    } else if apply_2d_style && is_political && opts.show_paper_texture {
         builtin_tex.adapt_to_size(w, h);
         if let Some(paper) = builtin_tex.paper_full.as_ref() {
             let lut = &builtin_tex.vic2_overlay_lut;

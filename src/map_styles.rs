@@ -425,7 +425,7 @@ impl MapStyleEngine {
         (Some(m_d), Some(t_d))
     }
 
-    fn find_mod_first_with_source(&self, mode: &str, candidates: &[&str], in_map_root: bool) -> Option<(PathBuf, &'static str)> {
+    pub fn find_mod_first_with_source(&self, mode: &str, candidates: &[&str], in_map_root: bool) -> Option<(PathBuf, &'static str)> {
         let game_dir = self.get_game_path(mode).filter(|p| Path::new(p).is_dir());
         let mod_dir = if self.use_mod_overlay {
             self.get_mod_path(mode).filter(|p| Path::new(p).is_dir())
@@ -481,7 +481,11 @@ impl MapStyleEngine {
         let normal_cands = ["world_normal.bmp", "world_normal_0.bmp", "world_normal.png"];
         let height_cands = ["heightmap.bmp", "heightmap.png"];
         let rivers_cands = ["rivers.bmp", "rivers.png"];
-        let paper_cands = ["overlay_tile.dds", "overlay_tile.tga", "overlay_tile.png", "overlay_tile.bmp", "paper.dds", "paper.png"];
+        let paper_cands = [
+            "map_overlay_tile.dds", "map_overlay_tile.tga", "map_overlay_tile.png",
+            "overlay_tile.dds", "overlay_tile.tga", "overlay_tile.png", "overlay_tile.bmp",
+            "paper.dds", "paper.png",
+        ];
 
         let water = self.find_mod_first_with_source(mode, &water_cands, false)
             .map(|(p, s)| (p.to_string_lossy().to_string(), s));
@@ -719,7 +723,11 @@ impl MapStyleEngine {
         }
 
         // 5. Paper
-        let paper_cands = ["overlay_tile.dds", "overlay_tile.tga", "overlay_tile.png", "overlay_tile.bmp", "paper.dds", "paper.png"];
+        let paper_cands = [
+            "map_overlay_tile.dds", "map_overlay_tile.tga", "map_overlay_tile.png",
+            "overlay_tile.dds", "overlay_tile.tga", "overlay_tile.png", "overlay_tile.bmp",
+            "paper.dds", "paper.png",
+        ];
         if let Some((p_fp, _)) = self
             .find_mod_first_with_source(&mode, &paper_cands, false)
             .or_else(|| self.find_mod_first_with_source(&mode, &paper_cands, true))
